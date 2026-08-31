@@ -2,6 +2,12 @@
 
 Go web app for tracking workouts. Multi-user, trainer–client roles, mobile-first, Russian UI.
 
+> **Legacy:** новые тренировки после 30.06.2026 записываются в АТЛАС
+> (`~/Developer/coach`, `/opt/atlas/data/coach.db`). Рабочими в этом репозитории
+> остаются только адаптеры: `bot/fact_bot.py`, `scripts/server_export.py`,
+> `scripts/export_obsidian.py`. `bot/bot.py` — rollback-копия старого AI→PostgreSQL
+> потока и не должна запускаться.
+
 ## Stack
 
 Go 1.22 · chi router · PostgreSQL 16 (pgx/pgxpool) · Go `html/template` · HTMX · PWA

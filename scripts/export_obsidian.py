@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Export new completed workouts to Obsidian journal.
+Export new completed Atlas workouts to Obsidian journal.
 
 Two modes:
   --from-json FILE  Read workouts from pre-fetched JSON (server-side data)
-  (default)         Query DB directly via SSH (requires server to be reachable)
+  (default)         Refresh and read the server-side Atlas JSON via SSH
 
 Usage:
   python3 scripts/export_obsidian.py                        # SSH mode
@@ -22,10 +22,8 @@ from pathlib import Path
 
 JOURNAL_DIR = Path.home() / "Desktop/Second Brain/Journal/Training"
 SSH_HOST = "root@89.127.216.143"
-DB_CONTAINER = "workout-tracker-db-1"
-DB_USER = "workout"
-DB_NAME = "workout_tracker"
-CLIENT_LOGIN = "Dymko"
+REMOTE_EXPORT = "/opt/workout-obsidian/export.py"
+REMOTE_JSON = "/opt/workout-obsidian/workouts.json"
 
 MONTHS_RU = {
     1: "Январь", 2: "Февраль", 3: "Март", 4: "Апрель",
@@ -34,62 +32,22 @@ MONTHS_RU = {
 }
 
 
-# ── DB access (SSH mode) ──────────────────────────────────────────────────────
-
-def run_query(sql):
-    cmd = f'docker exec {DB_CONTAINER} psql -U {DB_USER} -d {DB_NAME} -t -A -F"\t" -c "{sql}"'
+def fetch_workouts_via_ssh():
+    refresh = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=15", SSH_HOST, "python3", REMOTE_EXPORT],
+        capture_output=True,
+        text=True,
+    )
+    if refresh.returncode != 0:
+        raise RuntimeError(f"Atlas export failed: {refresh.stderr.strip()}")
     result = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=15", SSH_HOST, cmd],
-        capture_output=True, text=True,
+        ["ssh", "-o", "ConnectTimeout=15", SSH_HOST, "cat", REMOTE_JSON],
+        capture_output=True,
+        text=True,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"SSH/psql failed: {result.stderr.strip()}")
-    rows = []
-    for line in result.stdout.strip().splitlines():
-        line = line.strip()
-        if line and not line.startswith("("):
-            rows.append(line.split("\t"))
-    return rows
-
-
-def fetch_workouts_via_ssh():
-    rows = run_query(
-        "SELECT w.id, w.title, w.workout_date::text, COALESCE(g.name, ''), "
-        "COALESCE(we.name, ''), COALESCE(we.order_num::text, ''), "
-        "COALESCE(TRIM(TRAILING '0' FROM TRIM(TRAILING '.' FROM s.weight::text)), ''), "
-        "COALESCE(s.reps::text, '0') "
-        "FROM workouts w "
-        "LEFT JOIN gyms g ON g.id = w.gym_id "
-        "JOIN users u ON u.id = w.user_id "
-        "LEFT JOIN workout_exercises we ON we.workout_id = w.id "
-        "LEFT JOIN sets s ON s.workout_exercise_id = we.id "
-        f"WHERE u.login = '{CLIENT_LOGIN}' AND w.ended_at IS NOT NULL "
-        "ORDER BY w.workout_date, w.id, we.order_num, s.set_num"
-    )
-
-    workouts = []
-    current_wid = None
-    exercises_map = {}
-
-    for row in rows:
-        wid, title, wdate, gym, ex_name, ex_order, weight, reps_str = row
-        if wid != current_wid:
-            if current_wid is not None:
-                workouts[-1]["exercises"] = [exercises_map[k] for k in sorted(exercises_map)]
-            workouts.append({"id": wid, "title": title, "date": wdate, "gym": gym, "exercises": []})
-            current_wid = wid
-            exercises_map = {}
-        if ex_order:
-            order = int(ex_order)
-            name = ex_name.replace("×", "х")
-            if order not in exercises_map:
-                exercises_map[order] = {"name": name, "sets": []}
-            exercises_map[order]["sets"].append([weight, int(reps_str)])
-
-    if workouts:
-        workouts[-1]["exercises"] = [exercises_map[k] for k in sorted(exercises_map)]
-
-    return workouts
+        raise RuntimeError(f"Atlas JSON fetch failed: {result.stderr.strip()}")
+    return json.loads(result.stdout)
 
 
 # ── Obsidian file helpers ─────────────────────────────────────────────────────
@@ -161,8 +119,16 @@ def format_sets(sets):
 def format_block(num, wo, wo_date):
     date_str = f"{wo_date.day:02d}.{wo_date.month:02d}.{wo_date.year}"
     lines = [f"## Тренировка {num} — {wo['title']} | {date_str}", ""]
+    if wo.get("gym"):
+        lines += [f"**Зал:** {wo['gym']}", ""]
     for i, ex in enumerate(wo["exercises"], 1):
         lines.append(f"{i}. {ex['name']} — {format_sets(ex['sets'])}")
+    notes = (wo.get("notes") or "").strip()
+    if notes:
+        if wo["exercises"]:
+            lines.append("")
+        lines.append("> [!note]- Исходный текст тренера")
+        lines.extend("> " + line if line else ">" for line in notes.splitlines())
     lines += ["", "---", ""]
     return "\n".join(lines)
 
@@ -176,7 +142,7 @@ def main():
                         help="Read workouts from JSON file instead of querying DB via SSH")
     args = parser.parse_args()
 
-    print("workout-tracker → Obsidian sync")
+    print("Atlas → Obsidian sync")
 
     if args.from_json:
         all_workouts = json.loads(Path(args.from_json).read_text(encoding="utf-8"))

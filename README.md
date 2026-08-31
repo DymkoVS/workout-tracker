@@ -1,5 +1,9 @@
 # Workout Tracker
 
+> **Legacy с 30.06.2026.** История импортирована в АТЛАС. Новые тренировки,
+> Telegram fact-first запись, email-отчёт и Obsidian-экспорт используют Atlas
+> SQLite (`/opt/atlas/data/coach.db`). Этот PostgreSQL-контур хранится для истории.
+
 Personal workout tracking web app with trainer–client roles. Mobile-first, Russian UI.
 
 ## Stack
@@ -53,6 +57,10 @@ web/
   static/           PWA manifest, service worker, icons
 scripts/            import tools (Obsidian / iCloud journal → DB)
 ```
+
+Исключение внутри legacy-репозитория: `bot/fact_bot.py` и экспортные скрипты
+остаются операционными адаптерами АТЛАСА. Старый `bot/bot.py` сохранён только для
+отката и не запускается systemd-сервисом.
 
 ## Roles
 

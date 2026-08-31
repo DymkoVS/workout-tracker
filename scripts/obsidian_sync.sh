@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fetch workouts.json from server, merge new workouts into Obsidian journal.
+# Fetch Atlas workouts.json from server, merge new workouts into Obsidian journal.
 # Called by launchd every hour (com.vladimir.workout-obsidian-sync).
 
 SERVER="root@89.127.216.143"
