@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Telegram-бот fact-first записи тренировок в АТЛАС.
+"""Telegram-бот fact-first записи и Apple Health → АТЛАС сверки.
 
 Поток: переслать текст Александры → проверить дату/зал/название → один тап
 «Записать». Бот сохраняет выполненную сессию и исходный текст; упражнения и
 подходы не выдумывает. Дата нативного forward берётся из исходного сообщения,
 для обычного текста — московская дата сообщения боту.
+
+Фоновый проход читает live Apple Health SQLite в read-only режиме, передаёт в
+АТЛАС только силовые тренировки и один раз напоминает о несопоставленных.
 
 На сервере: /opt/workout-bot/fact_bot.py
 Деплой:    /Users/vladimir/Developer/workout-tracker/bot/deploy.sh
@@ -17,9 +20,10 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -60,6 +64,14 @@ APP_URL = os.getenv("ATLAS_APP_URL", "https://atlas.dymko.ru").rstrip("/")
 IMPORT_API_TOKEN = os.getenv("ATLAS_IMPORT_TOKEN") or os.environ["IMPORT_API_TOKEN"]
 AUTHOR_NAME = os.getenv("ATLAS_TELEGRAM_AUTHOR", "Александра (Telegram)")
 MOSCOW = ZoneInfo("Europe/Moscow")
+APPLE_HEALTH_DB = Path(os.getenv("APPLE_HEALTH_DB", "/opt/apple-health/data/health.db"))
+HEALTH_RECONCILE_FROM = os.getenv("HEALTH_RECONCILE_FROM", "2026-09-01")
+HEALTH_RECONCILE_INTERVAL_SEC = max(60, int(os.getenv("HEALTH_RECONCILE_INTERVAL_SEC", "900")))
+HEALTH_REMINDER_DELAY_MIN = max(0, int(os.getenv("HEALTH_REMINDER_DELAY_MIN", "120")))
+HEALTH_RECONCILE_STATE = Path(
+    os.getenv("HEALTH_RECONCILE_STATE", str(_DIR / "health_reconcile_state.json"))
+)
+STRENGTH_TYPES = ("traditionalStrengthTraining", "functionalStrengthTraining")
 
 # pending[telegram_user_id] = минимальный факт, ожидающий подтверждения.
 pending: dict[int, dict] = {}
@@ -106,6 +118,166 @@ def _api_import_fact(fact: dict) -> dict:
             "author_name": AUTHOR_NAME,
         },
     )
+
+
+def _health_source_id(workout: dict) -> str:
+    """Стабильный ключ HKWorkout без уточняемых метрик и имени устройства."""
+    stable = "\n".join(
+        str(workout.get(k) or "")
+        for k in ("date", "start_time", "end_time", "activity_type")
+    )
+    return "apple-health:" + hashlib.sha256(stable.encode()).hexdigest()[:32]
+
+
+def _read_strength_workouts() -> list[dict]:
+    """Читает только силовые HKWorkout из live SQLite в read-only режиме."""
+    if not APPLE_HEALTH_DB.exists():
+        return []
+    conn = sqlite3.connect(f"file:{APPLE_HEALTH_DB}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """SELECT date,start_time,end_time,duration_min,activity_type,
+                      active_energy_kcal,heart_rate_avg,heart_rate_max,source
+               FROM health_workouts
+               WHERE date >= ? AND activity_type IN (?,?)
+               ORDER BY date,start_time""",
+            (HEALTH_RECONCILE_FROM, *STRENGTH_TYPES),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def _api_import_health(workout: dict) -> dict:
+    payload = {
+        "client_login": CLIENT_LOGIN,
+        "date": workout["date"],
+        "source_id": _health_source_id(workout),
+        "start_time": workout["start_time"],
+        "end_time": workout["end_time"],
+        "activity_type": workout["activity_type"],
+        "source_name": workout.get("source") or "Apple Watch",
+    }
+    for key in ("duration_min", "active_energy_kcal", "heart_rate_avg", "heart_rate_max"):
+        if workout.get(key) is not None:
+            payload[key] = workout[key]
+    return _api("POST", "/api/import/health-workout", payload)
+
+
+def _load_reconcile_state() -> dict:
+    try:
+        data = json.loads(HEALTH_RECONCILE_STATE.read_text())
+        if isinstance(data, dict) and isinstance(data.get("notified"), dict):
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"notified": {}}
+
+
+def _save_reconcile_state(state: dict) -> None:
+    HEALTH_RECONCILE_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = HEALTH_RECONCILE_STATE.with_suffix(HEALTH_RECONCILE_STATE.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(HEALTH_RECONCILE_STATE)
+
+
+def _workout_ended_at(workout: dict) -> datetime | None:
+    try:
+        start = datetime.strptime(
+            f"{workout['date']} {workout['start_time']}", "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=MOSCOW)
+        end = datetime.strptime(
+            f"{workout['date']} {workout['end_time']}", "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=MOSCOW)
+        if end < start:  # редкая тренировка через полночь
+            end += timedelta(days=1)
+        return end
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _reminder_due(workout: dict, now: datetime | None = None) -> bool:
+    ended = _workout_ended_at(workout)
+    if ended is None:
+        return False
+    now = now or datetime.now(MOSCOW)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=MOSCOW)
+    return now >= ended + timedelta(minutes=HEALTH_REMINDER_DELAY_MIN)
+
+
+def _health_reminder_text(workout: dict, state: str) -> str:
+    duration = workout.get("duration_min")
+    duration_text = f", {round(duration)} мин" if duration is not None else ""
+    when = f"{_fmt_date(workout['date'])}, {workout['start_time'][:5]}–{workout['end_time'][:5]}"
+    if state == "ambiguous_date":
+        return (
+            f"⌚ Apple Watch записал силовую ({when}{duration_text}), но в Atlas на эту дату "
+            "несколько выполненных тренировок. Автоматически выбирать одну небезопасно."
+        )
+    if state == "session_already_linked":
+        return (
+            f"⌚ Нашёл вторую силовую Apple Watch ({when}{duration_text}) для уже связанной "
+            "тренировки Atlas. Нужна ручная проверка."
+        )
+    return (
+        f"⌚ Apple Watch записал силовую ({when}{duration_text}), но в Atlas тренировки пока нет.\n\n"
+        "Перешли сюда сообщение Александры — я сохраню факт и при следующей сверке привяжу часы."
+    )
+
+
+async def reconcile_health_once(application: Application, now: datetime | None = None) -> dict:
+    """Один идемпотентный проход Apple Health → Atlas + одноразовые напоминания."""
+    workouts = await asyncio.to_thread(_read_strength_workouts)
+    state = _load_reconcile_state()
+    notified = state["notified"]
+    stats = {"seen": len(workouts), "matched": 0, "missing": 0, "notified": 0}
+    dirty = False
+    for workout in workouts:
+        source_id = _health_source_id(workout)
+        try:
+            result = await asyncio.to_thread(_api_import_health, workout)
+        except Exception:
+            log.exception("Apple Health → Atlas reconcile error for %s", source_id)
+            continue
+        result_state = result.get("state")
+        if result_state in ("matched", "updated"):
+            stats["matched"] += 1
+            continue
+        if result_state not in ("missing_session", "ambiguous_date", "session_already_linked"):
+            log.warning("unknown health reconcile state %r for %s", result_state, source_id)
+            continue
+        stats["missing"] += 1
+        if source_id in notified or not _reminder_due(workout, now):
+            continue
+        await application.bot.send_message(
+            chat_id=ALLOWED_USER_ID,
+            text=_health_reminder_text(workout, result_state),
+        )
+        notified[source_id] = datetime.now(timezone.utc).isoformat()
+        dirty = True
+        stats["notified"] += 1
+    if dirty:
+        await asyncio.to_thread(_save_reconcile_state, state)
+    return stats
+
+
+async def _health_reconcile_loop(application: Application) -> None:
+    while True:
+        try:
+            stats = await reconcile_health_once(application)
+            log.info("health reconcile: %s", stats)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("health reconcile loop error")
+        await asyncio.sleep(HEALTH_RECONCILE_INTERVAL_SEC)
+
+
+async def _post_init(application: Application) -> None:
+    application.create_task(_health_reconcile_loop(application), name="health-reconcile")
 
 
 def _message_date(message: Message) -> str:
@@ -313,6 +485,7 @@ def main():
         .read_timeout(20)
         .write_timeout(20)
         .pool_timeout(20)
+        .post_init(_post_init)
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))

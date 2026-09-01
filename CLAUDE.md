@@ -8,6 +8,12 @@ Go web app for tracking workouts. Multi-user, trainer–client roles, mobile-fir
 > `scripts/export_obsidian.py`. `bot/bot.py` — rollback-копия старого AI→PostgreSQL
 > потока и не должна запускаться.
 
+Рабочий `fact_bot.py` также сверяет силовые Apple Health с выполненными сессиями
+АТЛАСА: read-only `/opt/apple-health/data/health.db` → защищённый
+`POST /api/import/health-workout`. Сверка не создаёт тренировку, игнорирует
+`running`, автоматически связывает только единственную done-сессию на дату и
+через два часа один раз напоминает о пропущенной/неоднозначной записи.
+
 ## Stack
 
 Go 1.22 · chi router · PostgreSQL 16 (pgx/pgxpool) · Go `html/template` · HTMX · PWA
@@ -72,6 +78,9 @@ SQL files in `migrations/` are numbered sequentially (`001_init.sql` … `009_*.
 ### Deployment
 
 Push to `master` → GitHub Actions (`.github/workflows/deploy.yml`) → SSH into server → `git pull && docker compose up --build -d`.
+
+Операционный Telegram-адаптер деплоится отдельно командой `bash bot/deploy.sh`;
+он работает как systemd `workout-bot` из `/opt/workout-bot/fact_bot.py`.
 
 ## Key Domain Concepts
 

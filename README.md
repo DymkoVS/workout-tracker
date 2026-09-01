@@ -62,6 +62,31 @@ scripts/            import tools (Obsidian / iCloud journal → DB)
 остаются операционными адаптерами АТЛАСА. Старый `bot/bot.py` сохранён только для
 отката и не запускается systemd-сервисом.
 
+### Рабочий Telegram-адаптер
+
+`bot/fact_bot.py` выполняет две независимые задачи:
+
+1. после подтверждения сохраняет в АТЛАС факт и исходный текст сообщения
+   Александры через `POST /api/import/fact`;
+2. каждые 15 минут читает `/opt/apple-health/data/health.db` в read-only режиме
+   и передаёт силовые Apple Watch в `POST /api/import/health-workout`.
+
+Сверка включена с `2026-09-01`. Учитываются только
+`traditionalStrengthTraining` и `functionalStrengthTraining`; разминка
+`running` игнорируется. Если через 120 минут после силовой нет единственной
+выполненной тренировки АТЛАСА на эту дату, бот присылает одно напоминание.
+Состояние отправленных напоминаний хранится атомарно вне git.
+
+Параметры окружения сервиса:
+
+- `APPLE_HEALTH_DB` — live SQLite, по умолчанию
+  `/opt/apple-health/data/health.db`;
+- `HEALTH_RECONCILE_FROM` — первая дата сверки, по умолчанию `2026-09-01`;
+- `HEALTH_RECONCILE_INTERVAL_SEC` — период, по умолчанию `900`;
+- `HEALTH_REMINDER_DELAY_MIN` — задержка напоминания, по умолчанию `120`;
+- `HEALTH_RECONCILE_STATE` — JSON состояния, по умолчанию
+  `/opt/workout-bot/health_reconcile_state.json`.
+
 ## Roles
 
 | Role | Access |
@@ -75,3 +100,7 @@ scripts/            import tools (Obsidian / iCloud journal → DB)
 Push to `master` → GitHub Actions → SSH into VPS → `git pull && docker compose up --build -d`.
 
 Migrations are applied manually via psql pipe on first deploy of a new migration file.
+
+Рабочий `workout-bot` разворачивается отдельно: `bash bot/deploy.sh`. Скрипт
+делает резервные копии текущего Python-файла, requirements и unit-файла,
+проверяет Python до замены и после перезапуска требует статус `active`.

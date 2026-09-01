@@ -9,7 +9,7 @@ LOCAL_DIR="/Users/vladimir/Developer/workout-tracker/bot"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 
 echo "→ Резервная копия и загрузка во временные файлы..."
-ssh "$SERVER" "set -e; mkdir -p '$REMOTE/logs'; cp '$REMOTE/requirements.txt' '$REMOTE/requirements.txt.bak-$STAMP'"
+ssh "$SERVER" "set -e; mkdir -p '$REMOTE/logs'; if [ -f '$REMOTE/fact_bot.py' ]; then cp '$REMOTE/fact_bot.py' '$REMOTE/fact_bot.py.bak-$STAMP'; fi; if [ -f '$REMOTE/requirements.txt' ]; then cp '$REMOTE/requirements.txt' '$REMOTE/requirements.txt.bak-$STAMP'; fi; if [ -f /etc/systemd/system/workout-bot.service ]; then cp /etc/systemd/system/workout-bot.service /etc/systemd/system/workout-bot.service.bak-$STAMP; fi"
 cat "$LOCAL_DIR/fact_bot.py" | ssh "$SERVER" "cat > '$REMOTE/fact_bot.py.new'"
 cat "$LOCAL_DIR/requirements.txt" | ssh "$SERVER" "cat > '$REMOTE/requirements.txt.new'"
 cat "$LOCAL_DIR/workout-bot.service" | ssh "$SERVER" "cat > /etc/systemd/system/workout-bot.service.new"
@@ -20,4 +20,4 @@ ssh "$SERVER" "set -e; '$REMOTE/venv/bin/python3' -m py_compile '$REMOTE/fact_bo
 echo "→ Перезапуск..."
 ssh "$SERVER" "set -e; systemctl daemon-reload; systemctl enable workout-bot; systemctl restart workout-bot; systemctl is-active workout-bot"
 
-echo "✅ workout-bot переключён на Atlas"
+echo "✅ workout-bot и Apple Health → Atlas сверка развёрнуты"
