@@ -14,6 +14,11 @@ Go web app for tracking workouts. Multi-user, trainer–client roles, mobile-fir
 `running`, автоматически связывает только единственную done-сессию на дату и
 через два часа один раз напоминает о пропущенной/неоднозначной записи.
 
+Перед fact-импортом `bot/workout_parser.py` консервативно разбирает явные
+`вес × повторы` без внешнего AI. Пользователь видит превью и выбирает детали или
+«только факт»; полный исходный текст сохраняется всегда. Парсер не должен
+додумывать неоднозначные старые строки или заменять существующие слоты плана.
+
 ## Stack
 
 Go 1.22 · chi router · PostgreSQL 16 (pgx/pgxpool) · Go `html/template` · HTMX · PWA
@@ -80,7 +85,8 @@ SQL files in `migrations/` are numbered sequentially (`001_init.sql` … `009_*.
 Push to `master` → GitHub Actions (`.github/workflows/deploy.yml`) → SSH into server → `git pull && docker compose up --build -d`.
 
 Операционный Telegram-адаптер деплоится отдельно командой `bash bot/deploy.sh`;
-он работает как systemd `workout-bot` из `/opt/workout-bot/fact_bot.py`.
+он работает как systemd `workout-bot` из `/opt/workout-bot/fact_bot.py` и
+загружает `/opt/workout-bot/workout_parser.py`.
 
 ## Key Domain Concepts
 

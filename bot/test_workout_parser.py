@@ -1,0 +1,93 @@
+import importlib.util
+import unittest
+from pathlib import Path
+
+
+SPEC = importlib.util.spec_from_file_location(
+    "workout_parser", Path(__file__).with_name("workout_parser.py")
+)
+parser = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(parser)
+
+
+FULL_BODY_A = """Тренировка Full Body. После отпуска
+
+1. Тяга вертикального блока 30×15, 40×12×2
+2. Жим в рычаге на верх груди по 10×15, 15×12, 20×12
+3. Сгибание сидя 36×15, 45×12, 54×10
+4. Платформа +50×12, 100×10, 150×8-10
+5. Разгибание сидя 40×12, 45×12, 50×10
+6. Суперсерия: сведения в пек дэк 5-6×12×3
+Пуловер в кроссовере широкий 5-6×12×3"""
+
+FULL_BODY_B = """Тренировка Full Body после отпуска 2.
+
+1. Разгибание сидя 35×15, 45×12, 54×10
+2. Платформа +50×15, 100×12, 150×10, 200×8-10
+3. Приведения 50×15, 59×15, 68×15
+4. Жим в тренажёре на середину 32×15, 40×12, 50×8-10
+5. Тяга в рычаге горизонт 2мя по 15×15, 30×12, 50×10
+6. Суперсерия: отведения на зпд 4-5-6×12×3
+/Разгибание из-за головы 4-5-6×12×3"""
+
+
+class WorkoutParserTests(unittest.TestCase):
+    def test_recent_full_body_a(self):
+        got = parser.parse_workout(FULL_BODY_A)
+        self.assertEqual([x["name"] for x in got["exercises"]], [
+            "Тяга вертикального блока",
+            "Жим в рычаге на верх груди",
+            "Сгибание сидя",
+            "Платформа",
+            "Разгибание сидя",
+            "сведения в пек дэк",
+            "Пуловер в кроссовере широкий",
+        ])
+        self.assertEqual(sum(len(x["sets"]) for x in got["exercises"]), 21)
+        self.assertEqual(got["exercises"][0]["sets"][1]["weight"], 40)
+        self.assertEqual(got["exercises"][0]["sets"][2]["reps"], 12)
+        self.assertTrue(got["exercises"][3]["sets"][-1]["estimated"])
+        self.assertIn("нижняя граница", got["exercises"][3]["sets"][-1]["note"])
+
+    def test_recent_full_body_b_and_superset_component(self):
+        got = parser.parse_workout(FULL_BODY_B)
+        self.assertEqual(len(got["exercises"]), 7)
+        self.assertEqual(sum(len(x["sets"]) for x in got["exercises"]), 22)
+        self.assertEqual(got["exercises"][-1]["name"], "Разгибание из-за головы")
+        self.assertEqual(got["exercises"][4]["sets"][0]["weight"], 15)
+        self.assertEqual(
+            [s["weight"] for s in got["exercises"][-1]["sets"]], [4, 5, 6]
+        )
+
+    def test_bodyweight_slash_reps_and_non_kg_units(self):
+        got = parser.parse_workout("""Тренировка 3. Задняя цепь.
+1. Г/Э ягодичная б/в×15, +5×12×2
+2. Сведения в бабке 25×15/12/15
+3. Голени сидя +2 плюхи ×15×3""")
+        self.assertEqual(len(got["exercises"]), 3)
+        self.assertIsNone(got["exercises"][0]["sets"][0]["weight"])
+        self.assertEqual([s["reps"] for s in got["exercises"][1]["sets"]], [15, 12, 15])
+        self.assertIsNone(got["exercises"][2]["sets"][0]["weight"])
+
+    def test_accumulated_history_is_not_fabricated(self):
+        got = parser.parse_workout("""Тренировка 2. Legs Full.
+1. Разгибания сидя 22×12, 27×10×3. 26.02. 32×15, 40×15×2
+2. Жим платформы +70×12, +100×12×3""")
+        self.assertEqual([x["name"] for x in got["exercises"]], ["Жим платформы"])
+        self.assertTrue(any("несколько дат" in warning for warning in got["warnings"]))
+
+    def test_numeric_continuations_are_skipped(self):
+        got = parser.parse_workout("""Тренировка 1. Квадры/голень.
+1. Жим платформы 20-15-12-10-10-10
+50, 75, 100, 150×3
+2. Приведения 40×15, 50×15×3""")
+        self.assertEqual([x["name"] for x in got["exercises"]], ["Приведения"])
+        self.assertTrue(got["warnings"])
+
+    def test_non_workout_text_has_no_details(self):
+        got = parser.parse_workout("Владимир, завтра тренировка в 10 в Фит")
+        self.assertEqual(got["exercises"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

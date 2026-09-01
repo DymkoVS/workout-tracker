@@ -40,6 +40,47 @@ class FactFirstTests(unittest.TestCase):
         b = bot._source_id("2026-08-31", "text")
         self.assertEqual(a, b)
 
+    def test_fact_api_can_include_sanitized_parser_details(self):
+        fact = {
+            "date": "2026-09-01", "title": "Full Body", "gym": "FitGround",
+            "source_id": "m1", "source_text": "text",
+            "parsed": {"exercises": [{
+                "name": "Тяга", "sets": [{
+                    "weight": 40, "reps": 12, "note": "", "estimated": False,
+                    "notation": "40×12",
+                }],
+            }]},
+        }
+        with patch.object(bot, "_api", return_value={"state": "created"}) as api:
+            bot._api_import_fact(fact, include_details=True)
+        payload = api.call_args.args[2]
+        self.assertEqual(payload["exercises"], [{
+            "name": "Тяга", "sets": [{"weight": 40, "reps": 12, "note": ""}],
+        }])
+
+        with patch.object(bot, "_api", return_value={}) as api:
+            bot._api_import_fact(fact, include_details=False)
+        self.assertEqual(api.call_args.args[2]["exercises"], [])
+
+    def test_parser_preview_offers_details_or_fact_only(self):
+        source = """Тренировка Full Body
+1. Тяга вертикального блока 30×15, 40×12×2
+2. Платформа 100×12, 150×8-10"""
+        fact = {
+            "date": "2026-09-01", "title": "Full Body", "gym": "FitGround",
+            "source_text": source, "parsed": bot.parse_workout(source),
+        }
+        preview = bot._preview(fact)
+        self.assertIn("2 упражнений, 5 подходов", preview)
+        self.assertIn("нижняя граница", preview)
+        callbacks = [
+            button.callback_data
+            for row in bot._confirm_kb(fact).inline_keyboard
+            for button in row
+        ]
+        self.assertIn("confirm:parsed", callbacks)
+        self.assertIn("confirm:fact", callbacks)
+
     def test_health_source_id_ignores_metrics_that_can_be_refined(self):
         workout = {
             "date": "2026-09-01", "start_time": "10:05:40", "end_time": "11:06:09",

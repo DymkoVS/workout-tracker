@@ -38,6 +38,11 @@ from telegram.ext import (
     filters,
 )
 
+try:  # На VPS модуль рядом со скриптом; в unittest репозиторий — namespace package.
+    from workout_parser import compact_set_summary, parse_workout
+except ModuleNotFoundError:  # pragma: no cover - зависит только от способа запуска
+    from bot.workout_parser import compact_set_summary, parse_workout
+
 _DIR = Path(__file__).parent
 load_dotenv(_DIR / ".env")
 
@@ -104,7 +109,23 @@ def _api_gyms() -> list[str]:
     return _api("GET", "/api/import/gyms").get("gyms", [])
 
 
-def _api_import_fact(fact: dict) -> dict:
+def _api_import_fact(fact: dict, include_details: bool = True) -> dict:
+    exercises = []
+    if include_details:
+        for exercise in fact.get("parsed", {}).get("exercises", []):
+            exercises.append(
+                {
+                    "name": exercise["name"],
+                    "sets": [
+                        {
+                            "weight": item.get("weight"),
+                            "reps": item.get("reps"),
+                            "note": item.get("note", ""),
+                        }
+                        for item in exercise.get("sets", [])
+                    ],
+                }
+            )
     return _api(
         "POST",
         "/api/import/fact",
@@ -116,6 +137,7 @@ def _api_import_fact(fact: dict) -> dict:
             "source_id": fact["source_id"],
             "source_text": fact["source_text"],
             "author_name": AUTHOR_NAME,
+            "exercises": exercises,
         },
     )
 
@@ -354,26 +376,75 @@ def _fmt_date(iso: str) -> str:
 
 
 def _preview(fact: dict) -> str:
-    source = fact["source_text"]
-    if len(source) > 1200:
-        source = source[:1200].rstrip() + "…"
+    parsed = fact.get("parsed") or {}
+    exercises = parsed.get("exercises") or []
+    if exercises:
+        set_count = sum(len(exercise.get("sets", [])) for exercise in exercises)
+        details = [
+            f"🧩 <b>Парсер:</b> {len(exercises)} упражнений, {set_count} подходов",
+        ]
+        if parsed.get("estimated_sets"):
+            details.append(
+                f"≈ {parsed['estimated_sets']} подходов содержат диапазон; "
+                "для цифр взята нижняя граница"
+            )
+        details.append("")
+        for index, exercise in enumerate(exercises[:12], 1):
+            summary = compact_set_summary(exercise.get("sets", []))
+            details.append(
+                f"{index}. <b>{html.escape(exercise['name'])}</b> — {html.escape(summary)}"
+            )
+        warnings = parsed.get("warnings") or []
+        if warnings:
+            details.extend(
+                [
+                    "",
+                    f"⚠️ Не уверен в {len(warnings)} фрагм.: они не попадут в подходы, "
+                    "но останутся в исходном тексте.",
+                ]
+            )
+        details.extend(
+            [
+                "",
+                "Исходное сообщение тоже сохраню. Если разбор выглядит верно — "
+                "записывай с упражнениями; иначе сохрани только факт.",
+            ]
+        )
+        source_block = details
+    else:
+        source = fact["source_text"]
+        if len(source) > 1200:
+            source = source[:1200].rstrip() + "…"
+        source_block = [
+            "Парсер не нашёл достаточно уверенных подходов. Сохраню факт и исходный текст.",
+            "",
+            f"<pre>{html.escape(source)}</pre>",
+        ]
     return "\n".join(
         [
             f"📌 <b>{html.escape(fact['title'])}</b>",
             f"📅 {_fmt_date(fact['date'])}",
             f"🏋 {html.escape(fact.get('gym') or 'зал не указан')}",
             "",
-            "Сохраню факт тренировки и исходный текст — без выдуманных упражнений и подходов.",
-            "",
-            f"<pre>{html.escape(source)}</pre>",
+            *source_block,
         ]
     )
 
 
-def _confirm_kb() -> InlineKeyboardMarkup:
+def _confirm_kb(fact: dict) -> InlineKeyboardMarkup:
+    if fact.get("parsed", {}).get("exercises"):
+        return InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("✅ С упражнениями", callback_data="confirm:parsed")],
+                [
+                    InlineKeyboardButton("📌 Только факт", callback_data="confirm:fact"),
+                    InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
+                ],
+            ]
+        )
     return InlineKeyboardMarkup(
         [[
-            InlineKeyboardButton("✅ Записать в Atlas", callback_data="confirm"),
+            InlineKeyboardButton("✅ Записать факт", callback_data="confirm:fact"),
             InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
         ]]
     )
@@ -384,7 +455,8 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "Перешли сюда сообщение Александры с тренировкой. Я возьму дату исходного "
-        "сообщения, сохраню факт и полный текст в Atlas.\n\n"
+        "сообщения, разберу упражнения и покажу превью. Ты выберешь: сохранить "
+        "разбор или только факт с исходным текстом.\n\n"
         "Для обычного скопированного текста используется сегодняшняя московская дата.\n"
         "/cancel — отменить текущую запись"
     )
@@ -409,6 +481,7 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
         "title": _classify_title(text),
         "gym": _detect_gym(text),
         "source_text": text,
+        "parsed": parse_workout(text),
     }
     fact["source_id"] = _source_id(fact["date"], text)
     pending[uid] = fact
@@ -428,7 +501,9 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await update.message.reply_text(_preview(fact), parse_mode="HTML", reply_markup=_confirm_kb())
+    await update.message.reply_text(
+        _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
+    )
 
 
 async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
@@ -445,7 +520,9 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("Нет данных. Перешли сообщение заново.")
             return
         fact["gym"] = action[len("gym:"):] or None
-        await q.edit_message_text(_preview(fact), parse_mode="HTML", reply_markup=_confirm_kb())
+        await q.edit_message_text(
+            _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
+        )
         return
 
     if action == "cancel":
@@ -453,16 +530,20 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("❌ Отменено.")
         return
 
-    if action != "confirm":
+    if action not in ("confirm", "confirm:parsed", "confirm:fact"):
         return
     fact = pending.get(uid)
     if not fact:
         await q.edit_message_text("Нет данных. Перешли сообщение заново.")
         return
 
-    await q.edit_message_text("⏳ Сохраняю факт тренировки в Atlas...")
+    include_details = action in ("confirm", "confirm:parsed")
+    await q.edit_message_text(
+        "⏳ Сохраняю тренировку с упражнениями в Atlas..."
+        if include_details else "⏳ Сохраняю факт тренировки в Atlas..."
+    )
     try:
-        result = await asyncio.to_thread(_api_import_fact, fact)
+        result = await asyncio.to_thread(_api_import_fact, fact, include_details)
     except Exception as exc:
         log.exception("Atlas import error")
         await q.edit_message_text(
@@ -473,20 +554,33 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
     pending.pop(uid, None)
     session_id = result.get("id")
     state = result.get("state")
+    imported_slots = result.get("slots", 0)
+    imported_sets = result.get("sets", 0)
+    details_text = (
+        f" Распознано: {imported_slots} упражнений, {imported_sets} подходов."
+        if imported_slots
+        else ""
+    )
     open_kb = InlineKeyboardMarkup(
         [[InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")]]
     )
     if state == "duplicate_date":
         message = f"ℹ️ На {_fmt_date(fact['date'])} тренировка уже есть. Дубликат не создавал."
     elif state == "duplicate_source":
-        message = f"ℹ️ Это сообщение уже было записано за {_fmt_date(fact['date'])}."
+        message = (
+            f"ℹ️ Это сообщение уже было записано за {_fmt_date(fact['date'])}."
+            + details_text
+        )
     elif state == "completed_plan":
         message = (
             f"✅ Плановая тренировка отмечена выполненной за {_fmt_date(fact['date'])}; "
-            "текст сохранён."
+            "текст сохранён." + details_text
         )
     else:
-        message = f"✅ <b>{html.escape(fact['title'])}</b> — записана за {_fmt_date(fact['date'])}."
+        message = (
+            f"✅ <b>{html.escape(fact['title'])}</b> — записана за {_fmt_date(fact['date'])}."
+            + details_text
+        )
     try:
         await q.edit_message_text(message, parse_mode="HTML", reply_markup=open_kb)
     except Exception:
