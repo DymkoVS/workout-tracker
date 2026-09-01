@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import os
 import sqlite3
@@ -96,6 +97,23 @@ class FactFirstTests(unittest.TestCase):
 
 
 class HealthReconcileTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_task_is_cancelled_on_shutdown(self):
+        started = asyncio.Event()
+
+        async def loop(_application):
+            started.set()
+            await asyncio.Event().wait()
+
+        application = SimpleNamespace(bot_data={})
+        with patch.object(bot, "_health_reconcile_loop", side_effect=loop):
+            await bot._post_init(application)
+            await started.wait()
+            task = application.bot_data["health_reconcile_task"]
+            self.assertFalse(task.done())
+            await bot._post_shutdown(application)
+        self.assertTrue(task.cancelled())
+        self.assertNotIn("health_reconcile_task", application.bot_data)
+
     async def test_missing_workout_notifies_only_once(self):
         workout = {
             "date": "2026-09-01", "start_time": "10:05:40", "end_time": "11:06:09",

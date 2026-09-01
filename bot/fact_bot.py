@@ -277,7 +277,23 @@ async def _health_reconcile_loop(application: Application) -> None:
 
 
 async def _post_init(application: Application) -> None:
-    application.create_task(_health_reconcile_loop(application), name="health-reconcile")
+    # post_init вызывается до Application.start(), поэтому PTB create_task здесь
+    # предупреждает, что не сможет дождаться задачи. Храним asyncio-задачу сами
+    # и явно завершаем её в post_shutdown.
+    application.bot_data["health_reconcile_task"] = asyncio.create_task(
+        _health_reconcile_loop(application), name="health-reconcile"
+    )
+
+
+async def _post_shutdown(application: Application) -> None:
+    task = application.bot_data.pop("health_reconcile_task", None)
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 
 def _message_date(message: Message) -> str:
@@ -486,6 +502,7 @@ def main():
         .write_timeout(20)
         .pool_timeout(20)
         .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
