@@ -34,6 +34,10 @@ _TOKEN_RE = re.compile(
 )
 _NUMBERED_RE = re.compile(r"^\s*(\d{1,2})[.)]\s*(.+)$")
 _DATE_MARKER_RE = re.compile(r"\b\d{1,2}\.\d{2}(?:\.\d{2,4})?\b")
+_TELEGRAM_META_RE = re.compile(
+    r"^Telegram\s+message\d+\s*·\s*\d{1,2}\s+[A-Za-z]+\s+\d{4},",
+    re.IGNORECASE,
+)
 _WEIGHT_CHAIN_RE = re.compile(
     rf"(?<!\d)(?P<weights>{_NUMBER}(?:\s*[-–—]\s*{_NUMBER}){{2,}})"
     rf"\s*[×xх]\s*(?P<reps>\d+(?:\s*[-–—]\s*\d+)?)"
@@ -185,6 +189,8 @@ def _segments(text: str) -> tuple[list[str], list[str]]:
     current_superset = False
     for line in lines:
         if not line:
+            continue
+        if _TELEGRAM_META_RE.match(line):
             continue
         if line.casefold().startswith("тренировк"):
             continue

@@ -18,6 +18,9 @@ Go web app for tracking workouts. Multi-user, trainer–client roles, mobile-fir
 `вес × повторы` без внешнего AI. Пользователь видит превью и выбирает детали или
 «только факт»; полный исходный текст сохраняется всегда. Парсер не должен
 додумывать неоднозначные старые строки или заменять существующие слоты плана.
+Для исторических fact-only записей использовать `bot/backfill_fact_details.py`:
+без аргументов это read-only предпросмотр, запись допускается только через
+явные `--apply-session ID` и только при нуле предупреждений парсера.
 
 ## Stack
 
@@ -86,7 +89,8 @@ Push to `master` → GitHub Actions (`.github/workflows/deploy.yml`) → SSH int
 
 Операционный Telegram-адаптер деплоится отдельно командой `bash bot/deploy.sh`;
 он работает как systemd `workout-bot` из `/opt/workout-bot/fact_bot.py` и
-загружает `/opt/workout-bot/workout_parser.py`.
+загружает `/opt/workout-bot/workout_parser.py`; эта же команда устанавливает
+`/opt/workout-bot/backfill_fact_details.py`.
 
 ## Key Domain Concepts
 

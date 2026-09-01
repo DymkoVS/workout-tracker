@@ -88,6 +88,13 @@ class WorkoutParserTests(unittest.TestCase):
         got = parser.parse_workout("Владимир, завтра тренировка в 10 в Фит")
         self.assertEqual(got["exercises"], [])
 
+    def test_telegram_export_metadata_is_ignored(self):
+        got = parser.parse_workout("""Telegram message6266 · 15 August 2026, 20:28:02 · Александра
+Тренировка Full Body
+1. Платформа 50×12, 100×10""")
+        self.assertEqual(len(got["exercises"]), 1)
+        self.assertEqual(got["warnings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

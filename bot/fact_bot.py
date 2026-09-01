@@ -135,6 +135,7 @@ def _api_import_fact(fact: dict, include_details: bool = True) -> dict:
             "label": fact["title"],
             "gym": fact.get("gym") or "",
             "source_id": fact["source_id"],
+            "source_system": fact.get("source_system", "telegram-bot"),
             "source_text": fact["source_text"],
             "author_name": AUTHOR_NAME,
             "exercises": exercises,

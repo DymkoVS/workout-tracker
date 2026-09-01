@@ -57,6 +57,7 @@ class FactFirstTests(unittest.TestCase):
         self.assertEqual(payload["exercises"], [{
             "name": "Тяга", "sets": [{"weight": 40, "reps": 12, "note": ""}],
         }])
+        self.assertEqual(payload["source_system"], "telegram-bot")
 
         with patch.object(bot, "_api", return_value={}) as api:
             bot._api_import_fact(fact, include_details=False)
