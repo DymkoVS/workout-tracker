@@ -196,5 +196,47 @@ class HealthReconcileTests(unittest.IsolatedAsyncioTestCase):
         application.bot.send_message.assert_not_awaited()
 
 
+class PackageMenuTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        patcher = patch.object(bot.packages, "DB_PATH", Path(self.tmp.name) / "p.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+        bot.awaiting_amount.clear()
+
+    def _update(self, text):
+        msg = SimpleNamespace(text=text, reply_text=AsyncMock(), date=None, forward_date=None)
+        return SimpleNamespace(
+            message=msg, effective_user=SimpleNamespace(id=bot.ALLOWED_USER_ID)
+        ), msg
+
+    def test_paid_button_without_history_asks_amount_then_creates_package(self):
+        update, msg = self._update(bot.BTN_PAID)
+        asyncio.run(bot.handle_menu(update, None))
+        self.assertIn("Сколько оплатил", msg.reply_text.call_args.args[0])
+        bot.awaiting_amount.add(bot.ALLOWED_USER_ID)
+        update, msg = self._update("27500")
+        asyncio.run(bot.handle_text(update, None))
+        self.assertIn("Пакет заведён", msg.reply_text.call_args.args[0])
+        conn = bot.packages.connect()
+        self.assertEqual(bot.packages.open_package(conn)["amount"], 27500)
+        conn.close()
+
+    def test_paid_button_with_history_offers_same_amount(self):
+        conn = bot.packages.connect()
+        bot.packages.add_package(conn, 27500, 10, "2026-10-09 17:40")
+        conn.close()
+        update, msg = self._update(bot.BTN_PAID)
+        asyncio.run(bot.handle_menu(update, None))
+        kb = msg.reply_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, "pay:same")
+
+    def test_package_button_shows_status(self):
+        update, msg = self._update(bot.BTN_PACKAGE)
+        asyncio.run(bot.handle_menu(update, None))
+        self.assertIn("Пакетов оплат пока нет", msg.reply_text.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

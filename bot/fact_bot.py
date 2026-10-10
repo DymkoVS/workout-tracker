@@ -32,7 +32,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -306,6 +312,18 @@ async def _health_reconcile_loop(application: Application) -> None:
 
 
 async def _post_init(application: Application) -> None:
+    try:  # показать постоянное меню без /start
+        if getattr(application, "bot", None) is None:
+            raise LookupError("no bot")
+        await application.bot.send_message(
+            chat_id=ALLOWED_USER_ID,
+            text="Обновил бота: внизу кнопки «📦 Пакет» и «💳 Оплатил».",
+            reply_markup=MENU_KB,
+        )
+    except LookupError:
+        pass
+    except Exception:
+        log.exception("menu push failed")
     # post_init вызывается до Application.start(), поэтому PTB create_task здесь
     # предупреждает, что не сможет дождаться задачи. Храним asyncio-задачу сами
     # и явно завершаем её в post_shutdown.
@@ -467,7 +485,9 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
         "Для обычного скопированного текста используется сегодняшняя московская дата.\n"
         "/cancel — отменить текущую запись\n"
         "/package — оплаченные тренировки с тренером\n"
-        "/paid СУММА [КОЛ-ВО] — завести новый пакет оплаты"
+        "/paid СУММА [КОЛ-ВО] — завести новый пакет оплаты\n\n"
+        "Команды помнить не нужно: внизу кнопки «Пакет» и «Оплатил».",
+        reply_markup=MENU_KB,
     )
 
 
@@ -503,6 +523,24 @@ def _package_reply(result: dict, conn) -> str:
     return text
 
 
+BTN_PACKAGE = "📦 Пакет"
+BTN_PAID = "💳 Оплатил"
+MENU_KB = ReplyKeyboardMarkup(
+    [[BTN_PACKAGE, BTN_PAID]], resize_keyboard=True, is_persistent=True
+)
+awaiting_amount: set[int] = set()
+
+
+def _create_package(amount: int, total: int = 10) -> str:
+    conn = packages.connect()
+    try:
+        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
+        packages.add_package(conn, amount, total, paid_at)
+        return "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date)
+    finally:
+        conn.close()
+
+
 async def cmd_package(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
@@ -511,13 +549,39 @@ async def cmd_package(update: Update, _: ContextTypes.DEFAULT_TYPE):
         text = packages.status_text(conn, _fmt_date)
     finally:
         conn.close()
-    await update.message.reply_text(text, parse_mode="HTML")
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=MENU_KB)
+
+
+async def _ask_paid(send) -> None:
+    """Предлагает завести пакет: «как в прошлый раз» одним тапом или другая сумма."""
+    conn = packages.connect()
+    try:
+        last = packages.last_package(conn)
+    finally:
+        conn.close()
+    if last is None:
+        await send("Сколько оплатил? Напиши сумму числом, например 27500.")
+        return
+    rows = [
+        [InlineKeyboardButton(
+            f"✅ {packages.fmt_money(last['amount'])} · {last['sessions_total']} трен.",
+            callback_data="pay:same",
+        )],
+        [
+            InlineKeyboardButton("✏️ Другая сумма", callback_data="pay:other"),
+            InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
+        ],
+    ]
+    await send("💳 Завести новый пакет оплаты?", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     args = context.args or []
+    if not args:
+        await _ask_paid(update.message.reply_text)
+        return
     try:
         amount = int(args[0].replace(" ", ""))
         total = int(args[1]) if len(args) > 1 else 10
@@ -526,14 +590,18 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except (IndexError, ValueError):
         await update.message.reply_text("Формат: /paid СУММА [КОЛ-ВО], например /paid 27500 10")
         return
-    conn = packages.connect()
-    try:
-        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
-        packages.add_package(conn, amount, total, paid_at)
-        text = "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date)
-    finally:
-        conn.close()
-    await update.message.reply_text(text, parse_mode="HTML")
+    await update.message.reply_text(
+        _create_package(amount, total), parse_mode="HTML", reply_markup=MENU_KB
+    )
+
+
+async def handle_menu(update: Update, _: ContextTypes.DEFAULT_TYPE):
+    if not _auth(update):
+        return
+    if update.message.text == BTN_PACKAGE:
+        await cmd_package(update, _)
+    else:
+        await _ask_paid(update.message.reply_text)
 
 
 async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
@@ -543,6 +611,13 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
 
     uid = update.effective_user.id
     text = (update.message.text or "").strip()
+    if uid in awaiting_amount:
+        awaiting_amount.discard(uid)
+        if re.fullmatch(r"\d[\d\s]{2,8}", text) and int(text.replace(" ", "")) > 0:
+            await update.message.reply_text(
+                _create_package(int(text.replace(" ", ""))), parse_mode="HTML", reply_markup=MENU_KB
+            )
+            return
     fact = {
         "date": _message_date(update.message),
         "title": _classify_title(text),
@@ -593,7 +668,9 @@ async def _handle_package_callback(q, action: str) -> None:
             )
     finally:
         conn.close()
-    rows = q.message.reply_markup.inline_keyboard[:1] if q.message.reply_markup else []
+    rows = list(q.message.reply_markup.inline_keyboard[:1]) if q.message.reply_markup else []
+    if kind == "coach" and result.get("closed") and result["state"] == "recorded":
+        rows.append([InlineKeyboardButton("💳 Оплатил — завести пакет", callback_data="pay:ask")])
     try:
         await q.edit_message_text(
             q.message.text_html.replace("\n\n👤 Это была тренировка с тренером?", "")
@@ -624,12 +701,34 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if action in ("pay:ask", "pay:same", "pay:other"):
+        if action == "pay:ask":
+            await _ask_paid(q.message.reply_text)
+        elif action == "pay:other":
+            awaiting_amount.add(uid)
+            await q.edit_message_text("Напиши сумму числом, например 27500.")
+        else:
+            conn = packages.connect()
+            try:
+                last = packages.last_package(conn)
+            finally:
+                conn.close()
+            if last is None:
+                awaiting_amount.add(uid)
+                await q.edit_message_text("Напиши сумму числом, например 27500.")
+            else:
+                await q.edit_message_text(
+                    _create_package(last["amount"], last["sessions_total"]), parse_mode="HTML"
+                )
+        return
+
     if action.startswith("pk:"):
         await _handle_package_callback(q, action)
         return
 
     if action == "cancel":
         pending.pop(uid, None)
+        awaiting_amount.discard(uid)
         await q.edit_message_text("❌ Отменено.")
         return
 
@@ -710,6 +809,9 @@ def main():
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("package", cmd_package))
     app.add_handler(CommandHandler("paid", cmd_paid))
+    app.add_handler(
+        MessageHandler(filters.Regex(f"^({BTN_PACKAGE}|{BTN_PAID})$"), handle_menu)
+    )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))
     log.info("workout-bot started: fact-first Atlas mode")
