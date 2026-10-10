@@ -6,6 +6,10 @@
 подходы не выдумывает. Дата нативного forward берётся из исходного сообщения,
 для обычного текста — московская дата сообщения боту.
 
+После записи бот спрашивает «с тренером / самостоятельно»; тренировки с тренером
+списываются из оплаченного пакета (packages.py), на последней бот напоминает об
+оплате. /package — статус пакета, /paid СУММА [КОЛ-ВО] — завести новый пакет.
+
 Фоновый проход читает live Apple Health SQLite в read-only режиме, передаёт в
 АТЛАС только силовые тренировки и один раз напоминает о несопоставленных.
 
@@ -38,9 +42,11 @@ from telegram.ext import (
     filters,
 )
 
-try:  # На VPS модуль рядом со скриптом; в unittest репозиторий — namespace package.
+try:  # На VPS модули рядом со скриптом; в unittest репозиторий — namespace package.
+    import packages
     from workout_parser import compact_set_summary, parse_workout
 except ModuleNotFoundError:  # pragma: no cover - зависит только от способа запуска
+    from bot import packages
     from bot.workout_parser import compact_set_summary, parse_workout
 
 _DIR = Path(__file__).parent
@@ -459,7 +465,9 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
         "сообщения, разберу упражнения и покажу превью. Ты выберешь: сохранить "
         "разбор или только факт с исходным текстом.\n\n"
         "Для обычного скопированного текста используется сегодняшняя московская дата.\n"
-        "/cancel — отменить текущую запись"
+        "/cancel — отменить текущую запись\n"
+        "/package — оплаченные тренировки с тренером\n"
+        "/paid СУММА [КОЛ-ВО] — завести новый пакет оплаты"
     )
 
 
@@ -468,6 +476,64 @@ async def cmd_cancel(update: Update, _: ContextTypes.DEFAULT_TYPE):
         return
     pending.pop(update.effective_user.id, None)
     await update.message.reply_text("Отменено.")
+
+
+def _pk_kb(session_id, date: str) -> list[InlineKeyboardButton]:
+    return [
+        InlineKeyboardButton("👤 С тренером", callback_data=f"pk:coach:{session_id}:{date}"),
+        InlineKeyboardButton("🏃 Самостоятельно", callback_data=f"pk:self:{session_id}:{date}"),
+    ]
+
+
+def _package_reply(result: dict, conn) -> str:
+    state = result["state"]
+    if state == "no_package":
+        return (
+            "⚠️ Открытого пакета оплат нет — тренировка в счётчик не попала.\n"
+            "Завести пакет: /paid СУММА [КОЛ-ВО]"
+        )
+    n, total = result["used"], result["total"]
+    if state == "already":
+        return f"ℹ️ Уже учтена в пакете: {n} из {total}."
+    text = f"📦 Тренировка с тренером: <b>{n} из {total}</b>, осталось {total - n}."
+    if result["closed"]:
+        text += f"\n\n🏁 Это была последняя тренировка пакета.\n\n{packages.payment_text(conn)}"
+    elif n == total - 1:
+        text += "\n⚠️ Следующая — последняя в пакете."
+    return text
+
+
+async def cmd_package(update: Update, _: ContextTypes.DEFAULT_TYPE):
+    if not _auth(update):
+        return
+    conn = packages.connect()
+    try:
+        text = packages.status_text(conn, _fmt_date)
+    finally:
+        conn.close()
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _auth(update):
+        return
+    args = context.args or []
+    try:
+        amount = int(args[0].replace(" ", ""))
+        total = int(args[1]) if len(args) > 1 else 10
+        if amount <= 0 or total <= 0:
+            raise ValueError
+    except (IndexError, ValueError):
+        await update.message.reply_text("Формат: /paid СУММА [КОЛ-ВО], например /paid 27500 10")
+        return
+    conn = packages.connect()
+    try:
+        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
+        packages.add_package(conn, amount, total, paid_at)
+        text = "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date)
+    finally:
+        conn.close()
+    await update.message.reply_text(text, parse_mode="HTML")
 
 
 async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
@@ -507,6 +573,38 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def _handle_package_callback(q, action: str) -> None:
+    try:
+        _, kind, session_id, date = action.split(":", 3)
+    except ValueError:
+        return
+    conn = packages.connect()
+    try:
+        if kind == "coach":
+            result = packages.record_session(conn, session_id, date)
+            note = _package_reply(result, conn)
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM package_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            note = (
+                "ℹ️ Эта тренировка уже учтена в пакете с тренером."
+                if row else "🏃 Самостоятельная — в пакет не идёт."
+            )
+    finally:
+        conn.close()
+    rows = q.message.reply_markup.inline_keyboard[:1] if q.message.reply_markup else []
+    try:
+        await q.edit_message_text(
+            q.message.text_html.replace("\n\n👤 Это была тренировка с тренером?", "")
+            + "\n\n" + note,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+        )
+    except Exception:
+        log.exception("package Telegram edit failed (session %s)", session_id)
+
+
 async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
@@ -524,6 +622,10 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
         )
+        return
+
+    if action.startswith("pk:"):
+        await _handle_package_callback(q, action)
         return
 
     if action == "cancel":
@@ -562,9 +664,13 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
         if imported_slots
         else ""
     )
-    open_kb = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")]]
-    )
+    kb_rows = [[InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")]]
+    if session_id is not None and state not in ("duplicate_date", "duplicate_source"):
+        message_suffix = "\n\n👤 Это была тренировка с тренером?"
+        kb_rows.append(_pk_kb(session_id, fact["date"]))
+    else:
+        message_suffix = ""
+    open_kb = InlineKeyboardMarkup(kb_rows)
     if state == "duplicate_date":
         message = f"ℹ️ На {_fmt_date(fact['date'])} тренировка уже есть. Дубликат не создавал."
     elif state == "duplicate_source":
@@ -583,7 +689,7 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
             + details_text
         )
     try:
-        await q.edit_message_text(message, parse_mode="HTML", reply_markup=open_kb)
+        await q.edit_message_text(message + message_suffix, parse_mode="HTML", reply_markup=open_kb)
     except Exception:
         log.exception("post-save Telegram edit failed (Atlas session %s already saved)", session_id)
 
@@ -602,6 +708,8 @@ def main():
     )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("package", cmd_package))
+    app.add_handler(CommandHandler("paid", cmd_paid))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))
     log.info("workout-bot started: fact-first Atlas mode")
