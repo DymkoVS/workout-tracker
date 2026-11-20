@@ -53,10 +53,10 @@ from telegram.ext import (
 
 try:  # На VPS модули рядом со скриптом; в unittest репозиторий — namespace package.
     import packages
-    from workout_parser import compact_set_summary, parse_workout
+    from workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 except ModuleNotFoundError:  # pragma: no cover - зависит только от способа запуска
     from bot import packages
-    from bot.workout_parser import compact_set_summary, parse_workout
+    from bot.workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 
 _DIR = Path(__file__).parent
 load_dotenv(_DIR / ".env")
@@ -84,7 +84,6 @@ if OLGA_CLIENT_ID < 0:
     raise ValueError("ATLAS_OLGA_CLIENT_ID must be a positive Atlas client ID")
 API_BASE_URL = os.getenv("ATLAS_API_BASE_URL", "http://localhost:8090").rstrip("/")
 ATLAS_DB = Path(os.getenv("ATLAS_DB", "/opt/atlas/data/coach.db"))
-OLGA_PREFIX = re.compile(r"^\s*ольга(?=$|[^\w])\s*[:,.—–-]?\s*", re.IGNORECASE)
 APP_URL = os.getenv("ATLAS_APP_URL", "https://atlas.dymko.ru").rstrip("/")
 # Совместимость со старым .env: при деплое ключ переименовывается без смены значения.
 IMPORT_API_TOKEN = os.getenv("ATLAS_IMPORT_TOKEN") or os.environ["IMPORT_API_TOKEN"]
@@ -489,16 +488,28 @@ def _draft_view(fact: dict) -> dict:
     text = _preview(fact)
     rows = []
     choices = fact.get("choices")
-    if choices:
+    selected = fact.get("supplement_target")
+    if selected:
+        label = html.escape(selected["label"][:80] or "Тренировка")
+        text = (
+            f"Подтверди добавление исходного текста.\n\n"
+            f"👤 <b>{_athlete_name(fact)}</b>\n"
+            f"📅 <b>{_fmt_date(fact['date'])}</b>\n"
+            f"🎯 <b>Сессия №{selected['id']} · {label}</b>\n\n"
+            "Текст станет отдельным комментарием. Подходы сохранятся."
+        )
+        rows.append([button("✅ Подтвердить добавление текста", "confirm-supplement")])
+        rows.append([button("Выбрать сессию заново", "change-target")])
+    elif choices:
         supplement = fact["choice_state"] == "duplicate_date"
         text += (
             "\n\nНа эту дату уже есть выполненная тренировка. Выбери, куда добавить "
-            "исходный текст. Существующие подходы сохранятся."
+            "исходный текст. Затем проверь спортсмена, дату и сессию."
             if supplement else "\n\nНа эту дату несколько планов. Выбери выполненный."
         )
         for session in choices:
             label = session["label"][:42] or "Тренировка"
-            action = "Дополнить" if supplement else "Завершить"
+            action = "Выбрать" if supplement else "Завершить"
             rows.append([button(f"{action} №{session['id']} · {label}", f"target:{session['id']}")])
     elif fact.get("gyms") is not None:
         text += "\n\n🏋 <b>В каком зале была тренировка?</b>"
@@ -519,6 +530,7 @@ def _draft_view(fact: dict) -> dict:
 def _clear_choices(fact: dict) -> None:
     fact.pop("choices", None)
     fact.pop("choice_state", None)
+    fact.pop("supplement_target", None)
 
 
 DATE_PROMPT = "Ответь на это сообщение датой в формате ДД.ММ.ГГГГ."
@@ -750,16 +762,15 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
             return
     if not text.strip():
         return
-    marker = OLGA_PREFIX.match(text)
-    if marker and not OLGA_CLIENT_ID:
+    marked_olga, workout_text = split_athlete_marker(text)
+    if marked_olga and not OLGA_CLIENT_ID:
         await message.reply_text("Профиль Ольги не подключён. Черновик не создан.")
         return
-    workout_text = text[marker.end():] if marker else text
     if not workout_text.strip():
         await message.reply_text("После пометки «Ольга» добавь текст тренировки.")
         return
     fact = {
-        "client_id": OLGA_CLIENT_ID if marker else 0,
+        "client_id": OLGA_CLIENT_ID if marked_olga else 0,
         "date": _message_date(message),
         "title": _classify_title(workout_text),
         "gym": _detect_gym(workout_text),
@@ -945,8 +956,16 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
         elif action.startswith("target:"):
             chosen = next((item for item in fact.get("choices", [])
                            if str(item["id"]) == action.removeprefix("target:")), None)
-            if chosen:
-                await _save_draft(q, uid, fact, target=chosen["id"], supplement=chosen["status"] == "done")
+            if chosen and chosen["status"] == "done":
+                fact["supplement_target"] = chosen
+                await q.edit_message_text(**_draft_view(fact))
+            elif chosen:
+                await _save_draft(q, uid, fact, target=chosen["id"])
+        elif action == "change-target" and fact.get("supplement_target"):
+            del fact["supplement_target"]
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "confirm-supplement" and fact.get("supplement_target"):
+            await _save_draft(q, uid, fact, target=fact["supplement_target"]["id"], supplement=True)
         return
 
     if action.startswith(("confirm", "gym:")) or action == "cancel":

@@ -14,9 +14,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 try:
-    from workout_parser import compact_set_summary, parse_workout
+    from workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 except ModuleNotFoundError:  # pragma: no cover
-    from bot.workout_parser import compact_set_summary, parse_workout
+    from bot.workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 
 
 DEFAULT_DB = "/opt/atlas/data/coach.db"
@@ -32,11 +32,15 @@ def read_fact_only(db_path: str) -> list[dict]:
     try:
         rows = db.execute(
             """
-            SELECT ps.id, ps.date, ps.label, ps.source_system,
+            SELECT ps.id, ps.date, ps.label, ps.source_system, ps.client_id, c.login AS client_login,
                    ps.source_workout_id, COALESCE(g.name, '') AS gym,
                    (SELECT sc.body FROM session_comments sc
-                    WHERE sc.planned_session_id = ps.id ORDER BY sc.id LIMIT 1) AS source_text
+                    WHERE sc.planned_session_id = ps.id AND sc.author_type='trainer'
+                      AND (sc.import_kind='' OR (sc.import_kind='fact'
+                           AND sc.import_system=ps.source_system AND sc.import_source_id=ps.source_workout_id))
+                    ORDER BY sc.id LIMIT 1) AS source_text
             FROM planned_sessions ps
+            JOIN clients c ON c.id=ps.client_id AND c.archived=0
             LEFT JOIN gyms g ON g.id = ps.gym_id
             WHERE ps.source_system IN ('telegram', 'telegram-bot')
               AND ps.status = 'done'
@@ -52,7 +56,8 @@ def read_fact_only(db_path: str) -> list[dict]:
 
 
 def parse_row(row: dict) -> dict:
-    parsed = parse_workout(row.get("source_text") or "")
+    _, workout_text = split_athlete_marker(row.get("source_text") or "")
+    parsed = parse_workout(workout_text)
     return {
         **row,
         "parsed": parsed,
@@ -87,9 +92,16 @@ def import_item(item: dict) -> dict:
     token = os.getenv("ATLAS_IMPORT_TOKEN") or os.environ["IMPORT_API_TOKEN"]
     base_url = os.getenv("ATLAS_API_BASE_URL", "http://localhost:8090").rstrip("/")
     client_login = os.getenv("ATLAS_CLIENT_LOGIN", "Vladimir")
+    second = int(os.getenv("ATLAS_OLGA_CLIENT_ID") or "0")
+    is_second = second > 0 and item["client_id"] == second
+    if not is_second and item["client_login"] != client_login:
+        raise ValueError("Владелец сессии не входит в разрешённые профили")
+    target_id = item["id"]
     author = os.getenv("ATLAS_TELEGRAM_AUTHOR", "Александра (Telegram)")
     payload = {
         "client_login": client_login,
+        **({"client_id": second} if is_second else {}),
+        "target_session_id": target_id,
         "date": item["date"],
         "label": item["label"],
         "gym": item["gym"],
@@ -120,7 +132,10 @@ def import_item(item: dict) -> dict:
     )
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            return json.load(response)
+            result = json.load(response)
+            if result.get("id") != target_id or result.get("state") != "duplicate_source":
+                raise RuntimeError("АТЛАС не подтвердил дополнение указанной сессии")
+            return result
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"Atlas HTTP {exc.code}: {exc.read().decode()[:300]}") from exc
 
@@ -129,7 +144,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", default=os.getenv("ATLAS_DB", DEFAULT_DB))
     parser.add_argument("--apply-session", type=int, action="append", default=[])
+    parser.add_argument("--expect-counts", type=int, nargs=2, metavar=("EXERCISES", "SETS"))
     args = parser.parse_args()
+    if args.expect_counts and len(args.apply_session) != 1:
+        parser.error("--expect-counts requires exactly one --apply-session")
 
     items = [parse_row(row) for row in read_fact_only(args.db)]
     if not args.apply_session:
@@ -144,7 +162,12 @@ def main() -> int:
             raise SystemExit(f"session {session_id}: fact-only запись не найдена")
         if not item["safe"]:
             raise SystemExit(f"session {session_id}: есть предупреждения, импорт запрещён")
-        results.append({"id": session_id, "result": import_item(item)})
+        if args.expect_counts and args.expect_counts != [len(item["summary"]), item["set_count"]]:
+            raise SystemExit(f"session {session_id}: изменилось число упражнений или подходов")
+        result = import_item(item)
+        if args.expect_counts and args.expect_counts != [result["slots"], result["sets"]]:
+            raise SystemExit(f"session {session_id}: АТЛАС вернул неожиданные счётчики деталей")
+        results.append({"id": session_id, "result": result})
     print(json.dumps(results, ensure_ascii=False, indent=2))
     return 0
 

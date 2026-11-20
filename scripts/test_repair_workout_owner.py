@@ -25,7 +25,7 @@ class TransferTests(unittest.TestCase):
             db.executescript("""
                 CREATE TABLE clients(id INTEGER PRIMARY KEY, trainer_id, archived);
                 CREATE TABLE planned_sessions(id INTEGER PRIMARY KEY, client_id, date, status,
-                    source_system, source_workout_id, mesocycle_id, meso_day_id, source_session_id);
+                    source_system, source_workout_id, mesocycle_id, meso_day_id, source_session_id, label);
                 CREATE TABLE session_comments(id INTEGER PRIMARY KEY, planned_session_id, body,
                     import_system, import_source_id, import_kind);
                 CREATE TABLE session_slots(id INTEGER PRIMARY KEY, planned_session_id, exercise_id);
@@ -35,9 +35,9 @@ class TransferTests(unittest.TestCase):
                 CREATE TABLE coach_decisions(planned_session_id, applied_to_session_id);
                 INSERT INTO clients VALUES(7,1,0),(8,1,0);
                 INSERT INTO planned_sessions VALUES(296,7,'2026-11-20','done','telegram-bot',
-                    '2026-11-20:example',NULL,NULL,NULL);
+                    '2026-11-20:example',NULL,NULL,NULL,'Initial');
                 INSERT INTO planned_sessions VALUES(295,7,'2026-11-18','done','telegram-bot',
-                    'previous',NULL,NULL,NULL);
+                    'previous',NULL,NULL,NULL,'Previous');
                 INSERT INTO session_slots VALUES(1,296,180),(2,296,190);
                 INSERT INTO sets VALUES(1,1,50,8,1),(2,1,55,8,1),(3,2,60,5,1);
             """)
@@ -61,7 +61,7 @@ class TransferTests(unittest.TestCase):
             db.execute(sql)
 
     def call(self, *, apply=False):
-        return repair(self.atlas, self.ledger, self.proof, apply=apply)
+        return repair(self.atlas, self.ledger, self.proof, apply=apply)[:3]
 
     def assert_original_owners(self):
         self.assertEqual(self.query(self.atlas, "SELECT id,client_id FROM planned_sessions ORDER BY id"),
@@ -85,6 +85,67 @@ class TransferTests(unittest.TestCase):
                          [("294",), ("295",)])
         self.assertEqual(self.call(apply=True), (False, False, 2))
 
+    def add_supplement(self):
+        self.second_text = "Ольга\n1. Тяга 40×8×2\n2. Присед 50×8"
+        proof = SimpleNamespace(
+            comment_id=51, date="2026-11-18", source_id="2026-11-20:wrong-date",
+            source_sha256=hashlib.sha256(self.second_text.encode()).hexdigest(),
+        )
+        with closing(sqlite3.connect(self.atlas)) as db, db:
+            db.execute("INSERT INTO session_comments VALUES(51,296,?,'telegram-bot',?,'supplement')",
+                       (self.second_text, proof.source_id))
+        return proof
+
+    def test_combined_repair_separates_comments_and_uses_only_one_charge(self):
+        second = self.add_supplement()
+        preview = repair(self.atlas, self.ledger, self.proof, split=second)
+        self.assertEqual(preview, (True, True, 3, None))
+        self.assert_original_owners()
+        moved, uncharged, before, target = repair(
+            self.atlas, self.ledger, self.proof, apply=True, split=second,
+        )
+        self.assertEqual((moved, uncharged, before), (True, True, 3))
+        self.assertNotEqual(target, 296)
+        corrected = second.date + ":" + hashlib.sha256(
+            f"{second.date}\n{self.second_text}".encode(),
+        ).hexdigest()[:32]
+        self.assertEqual(self.query(self.atlas, "SELECT id,client_id,date,source_workout_id FROM planned_sessions ORDER BY id"), [
+            (295, 7, "2026-11-18", "previous"), (296, 8, "2026-11-20", self.proof.source_id),
+            (target, 8, "2026-11-18", corrected),
+        ])
+        self.assertEqual(self.query(self.atlas, "SELECT id,planned_session_id,body,import_kind FROM session_comments ORDER BY id"),
+                         [(50, 296, self.source, "fact"), (51, target, self.second_text, "fact")])
+        self.assertEqual(self.query(self.atlas, "SELECT planned_session_id FROM session_slots"), [(296,), (296,)])
+        self.assertEqual(self.query(self.ledger, "SELECT session_id FROM package_sessions ORDER BY session_id"),
+                         [("294",), ("295",)])
+        self.assertEqual(repair(self.atlas, self.ledger, self.proof, apply=True, split=second),
+                         (False, False, 2, target))
+
+    def test_combined_repair_stops_if_second_workout_already_exists(self):
+        second = self.add_supplement()
+        self.mutate_fixture(self.atlas, """INSERT INTO planned_sessions VALUES
+                            (297,8,'2026-11-18','done','telegram-bot','another',NULL,NULL,NULL,'Other')""")
+        with self.assertRaisesRegex(ValueError, "исправленную дату"):
+            repair(self.atlas, self.ledger, self.proof, apply=True, split=second)
+        self.assertEqual(self.query(self.atlas, "SELECT planned_session_id FROM session_comments WHERE id=51"), [(296,)])
+        self.assertEqual(self.query(self.ledger, "SELECT count(*) FROM package_sessions"), [(3,)])
+
+    def test_combined_repair_stops_if_second_original_was_edited(self):
+        second = self.add_supplement()
+        self.mutate_fixture(self.atlas, "UPDATE session_comments SET body='different text' WHERE id=51")
+        with self.assertRaisesRegex(ValueError, "отделяемого комментария"):
+            repair(self.atlas, self.ledger, self.proof, apply=True, split=second)
+        self.assert_original_owners()
+
+    def test_combined_repair_rejects_partial_transaction_on_charge_error(self):
+        second = self.add_supplement()
+        self.mutate_fixture(self.ledger, """CREATE TRIGGER reject_delete BEFORE DELETE ON package_sessions
+                            BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            repair(self.atlas, self.ledger, self.proof, apply=True, split=second)
+        self.assert_original_owners()
+        self.assertEqual(self.query(self.atlas, "SELECT planned_session_id FROM session_comments WHERE id=51"), [(296,)])
+
     def test_partial_move_is_resumable_and_supports_scoped_ledger(self):
         self.mutate_fixture(self.atlas, "UPDATE planned_sessions SET client_id=8 WHERE id=296")
         self.mutate_fixture(self.ledger, "ALTER TABLE packages ADD COLUMN athlete TEXT DEFAULT 'vladimir'")
@@ -103,7 +164,7 @@ class TransferTests(unittest.TestCase):
         self.assert_original_owners()
         self.mutate_fixture(self.atlas, "DELETE FROM session_health_metrics")
         self.mutate_fixture(self.atlas, """INSERT INTO planned_sessions
-                            VALUES(297,8,'2026-11-20','done','telegram-bot','another',NULL,NULL,NULL)""")
+                            VALUES(297,8,'2026-11-20','done','telegram-bot','another',NULL,NULL,NULL,'Another')""")
         with self.assertRaisesRegex(ValueError, "получателя"):
             self.call(apply=True)
         self.assertEqual(self.query(self.atlas, "SELECT client_id FROM planned_sessions WHERE id=296"), [(7,)])

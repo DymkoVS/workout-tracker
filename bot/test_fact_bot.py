@@ -351,18 +351,43 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
             choice = await self._tap(first)
             text = choice.edit_message_text.call_args.kwargs["text"]
             self.assertIn("Ольга", text)
-            self.assertIn("Существующие подходы сохранятся", text)
+            self.assertIn("проверь спортсмена, дату и сессию", text)
             await self._tap(first)
             self.assertEqual(api.call_count, 1)
             callback = self._button("target:32")
+            preview = await self._tap(callback)
+            text = preview.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("Ольга", text)
+            self.assertIn("18.11.2026", text)
+            self.assertIn("Сессия №32 · Вечером", text)
             await self._tap(callback)
-            await self._tap(callback)
+            self.assertEqual(api.call_count, 1)
+            approval = self._button("confirm-supplement")
+            await self._tap(approval)
+            await self._tap(approval)
             self.assertEqual(api.call_count, 2)
         payload = api.call_args.args[2]
         self.assertEqual(payload["target_session_id"], 32)
         self.assertEqual(payload["source_text"], original)
         self.assertEqual(payload["exercises"], [])
         self.assertTrue(payload["supplement"])
+
+    async def test_changing_date_or_athlete_invalidates_supplement_confirmation(self):
+        for change in ("athlete", "date"):
+            with self.subTest(change=change):
+                await self._text("Ольга\nFitGround\n1. Тяга 40×8")
+                with patch.object(bot, "_api", return_value={"state": "duplicate_date", "sessions": [
+                    {"id": 296, "label": "Проверка", "status": "done"},
+                ]}) as api:
+                    await self._tap(self._button("confirm:fact"))
+                    await self._tap(self._button("target:296"))
+                    old = self._button("confirm-supplement")
+                    await self._tap(self._button(change))
+                    if change == "date":
+                        await self._text("02.11.2026", SimpleNamespace(message_id=201))
+                    await self._tap(old)
+                    self.assertEqual(api.call_count, 1)
+                    self.assertNotIn("supplement_target", bot.pending[bot.ALLOWED_USER_ID])
 
     async def test_apple_health_remains_with_primary_while_olga_is_selected(self):
         await self._text("FitGround\nСиловая")

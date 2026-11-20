@@ -218,6 +218,14 @@ def _segments(text: str) -> tuple[list[str], list[str]]:
     return segments, warnings
 
 
+_OLGA_PREFIX = re.compile(r"^\s*ольга(?=$|[^\w])\s*[:,.—–-]?\s*", re.IGNORECASE)
+
+
+def split_athlete_marker(text: str) -> tuple[bool, str]:
+    marker = _OLGA_PREFIX.match(text)
+    return (True, text[marker.end():]) if marker else (False, text)
+
+
 def parse_workout(text: str) -> dict[str, Any]:
     """Возвращает упражнения, диагностические счётчики и предупреждения."""
     segments, warnings = _segments(text)
