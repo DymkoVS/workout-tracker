@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import urllib.error
 import urllib.request
@@ -33,6 +34,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from telegram import (
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -74,7 +76,11 @@ for _noisy in ("httpx", "httpcore"):
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ALLOWED_USER_ID = int(os.environ["ALLOWED_TELEGRAM_USER_ID"])
+# This login stays the owner for HealthKit and the anchor for the trainer's roster.
 CLIENT_LOGIN = os.getenv("ATLAS_CLIENT_LOGIN", "Vladimir")
+OLGA_CLIENT_ID = int(os.getenv("ATLAS_OLGA_CLIENT_ID") or "0")
+if OLGA_CLIENT_ID < 0:
+    raise ValueError("ATLAS_OLGA_CLIENT_ID must be a positive Atlas client ID")
 API_BASE_URL = os.getenv("ATLAS_API_BASE_URL", "http://localhost:8090").rstrip("/")
 APP_URL = os.getenv("ATLAS_APP_URL", "https://atlas.dymko.ru").rstrip("/")
 # Совместимость со старым .env: при деплое ключ переименовывается без смены значения.
@@ -95,7 +101,10 @@ pending: dict[int, dict] = {}
 
 
 def _auth(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id == ALLOWED_USER_ID)
+    return bool(
+        update.effective_user and update.effective_user.id == ALLOWED_USER_ID
+        and update.effective_chat and update.effective_chat.type == "private"
+    )
 
 
 def _api(method: str, path: str, payload: dict | None = None) -> dict:
@@ -121,9 +130,11 @@ def _api_gyms() -> list[str]:
     return _api("GET", "/api/import/gyms").get("gyms", [])
 
 
-def _api_import_fact(fact: dict, include_details: bool = True) -> dict:
+def _api_import_fact(
+    fact: dict, include_details: bool = True, *, target_session_id: int = 0, supplement: bool = False,
+) -> dict:
     exercises = []
-    if include_details:
+    if include_details and not supplement:
         for exercise in fact.get("parsed", {}).get("exercises", []):
             exercises.append(
                 {
@@ -143,6 +154,9 @@ def _api_import_fact(fact: dict, include_details: bool = True) -> dict:
         "/api/import/fact",
         {
             "client_login": CLIENT_LOGIN,
+            **({"client_id": fact["client_id"]} if fact.get("client_id") else {}),
+            **({"target_session_id": target_session_id, "supplement": supplement}
+               if target_session_id else {}),
             "date": fact["date"],
             "label": fact["title"],
             "gym": fact.get("gym") or "",
@@ -400,6 +414,10 @@ def _fmt_date(iso: str) -> str:
         return str(iso)
 
 
+def _athlete_name(fact: dict) -> str:
+    return "Ольга Шведова" if fact.get("client_id") else "Владимир"
+
+
 def _preview(fact: dict) -> str:
     parsed = fact.get("parsed") or {}
     exercises = parsed.get("exercises") or []
@@ -448,7 +466,8 @@ def _preview(fact: dict) -> str:
     return "\n".join(
         [
             f"📌 <b>{html.escape(fact['title'])}</b>",
-            f"📅 {_fmt_date(fact['date'])}",
+            f"👤 <b>{_athlete_name(fact)}</b>",
+            f"📅 <b>{_fmt_date(fact['date'])}</b>",
             f"🏋 {html.escape(fact.get('gym') or 'зал не указан')}",
             "",
             *source_block,
@@ -456,23 +475,56 @@ def _preview(fact: dict) -> str:
     )
 
 
-def _confirm_kb(fact: dict) -> InlineKeyboardMarkup:
-    if fact.get("parsed", {}).get("exercises"):
-        return InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("✅ С упражнениями", callback_data="confirm:parsed")],
-                [
-                    InlineKeyboardButton("📌 Только факт", callback_data="confirm:fact"),
-                    InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
-                ],
-            ]
+def _draft_view(fact: dict) -> dict:
+    # Each rendered keyboard is usable only until the next action on this draft.
+    revision = secrets.token_urlsafe(8)
+    fact["revision"] = revision
+
+    def button(label: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(label, callback_data=f"w:{revision}:{action}")
+
+    text = _preview(fact)
+    rows = []
+    choices = fact.get("choices")
+    if choices:
+        supplement = fact["choice_state"] == "duplicate_date"
+        text += (
+            "\n\nНа эту дату уже есть выполненная тренировка. Выбери, куда добавить "
+            "исходный текст. Существующие подходы сохранятся."
+            if supplement else "\n\nНа эту дату несколько планов. Выбери выполненный."
         )
-    return InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton("✅ Записать факт", callback_data="confirm:fact"),
-            InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
-        ]]
-    )
+        for session in choices:
+            label = session["label"][:42] or "Тренировка"
+            action = "Дополнить" if supplement else "Завершить"
+            rows.append([button(f"{action} №{session['id']} · {label}", f"target:{session['id']}")])
+    elif fact.get("gyms") is not None:
+        text += "\n\n🏋 <b>В каком зале была тренировка?</b>"
+        rows.extend([button(gym, f"gym:{index}")] for index, gym in enumerate(fact["gyms"]))
+        rows.append([button("— без зала", "gym:none")])
+    else:
+        if fact["parsed"].get("exercises"):
+            rows.append([button("✅ С упражнениями", "confirm:parsed")])
+        rows.append([button("📌 Только факт", "confirm:fact")])
+    settings = [button("📅 Изменить дату", "date")]
+    if OLGA_CLIENT_ID:
+        other = "Владимир" if fact.get("client_id") else "Ольга Шведова"
+        settings.insert(0, button(other, "athlete"))
+    rows.extend((settings, [button("❌ Отмена", "cancel")]))
+    return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
+
+
+def _clear_choices(fact: dict) -> None:
+    fact.pop("choices", None)
+    fact.pop("choice_state", None)
+
+
+DATE_PROMPT = "Ответь на это сообщение датой в формате ДД.ММ.ГГГГ."
+DATE_RETRY = "Укажи прошедшую или сегодняшнюю дату в формате ДД.ММ.ГГГГ."
+
+
+async def _ask_date(message: Message, fact: dict, text: str) -> None:
+    prompt = await message.reply_text(text, reply_markup=ForceReply())
+    fact["date_prompt"] = prompt.message_id
 
 
 async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
@@ -482,7 +534,8 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
         "Перешли сюда сообщение Александры с тренировкой. Я возьму дату исходного "
         "сообщения, разберу упражнения и покажу превью. Ты выберешь: сохранить "
         "разбор или только факт с исходным текстом.\n\n"
-        "Для обычного скопированного текста используется сегодняшняя московская дата.\n"
+        "Каждое сообщение по умолчанию относится к Владимиру. Спортсмена и дату "
+        "можно изменить в превью. Для скопированного текста дата — сегодня по Москве.\n"
         "/cancel — отменить текущую запись\n"
         "/package — оплаченные тренировки с тренером\n"
         "/paid СУММА [КОЛ-ВО] — завести новый пакет оплаты\n\n"
@@ -569,7 +622,7 @@ async def _ask_paid(send) -> None:
         )],
         [
             InlineKeyboardButton("✏️ Другая сумма", callback_data="pay:other"),
-            InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
+            InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel"),
         ],
     ]
     await send("💳 Завести новый пакет оплаты?", reply_markup=InlineKeyboardMarkup(rows))
@@ -610,16 +663,41 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
         return
 
     uid = update.effective_user.id
-    text = (update.message.text or "").strip()
+    message = update.message
+    text = message.text or ""
+    fact = pending.get(uid)
+    reply = getattr(message, "reply_to_message", None)
+    if fact and reply and reply.message_id == fact.get("date_prompt"):
+        try:
+            corrected = datetime.strptime(text.strip(), "%d.%m.%Y").date()
+            if corrected > datetime.now(MOSCOW).date():
+                raise ValueError
+        except ValueError:
+            await _ask_date(message, fact, DATE_RETRY)
+            return
+        fact.pop("date_prompt")
+        fact["date"] = corrected.isoformat()
+        fact["source_id"] = _source_id(fact["date"], fact["source_text"])
+        _clear_choices(fact)
+        await message.reply_text(**_draft_view(fact))
+        return
+    if (re.fullmatch(r"\s*\d{1,2}\.\d{1,2}\.\d{4}\s*", text)
+            or getattr(reply, "text", None) in (DATE_PROMPT, DATE_RETRY)):
+        await message.reply_text("Чтобы изменить дату, ответь на приглашение из текущего превью.")
+        return
+
     if uid in awaiting_amount:
         awaiting_amount.discard(uid)
-        if re.fullmatch(r"\d[\d\s]{2,8}", text) and int(text.replace(" ", "")) > 0:
-            await update.message.reply_text(
-                _create_package(int(text.replace(" ", ""))), parse_mode="HTML", reply_markup=MENU_KB
+        value = text.strip()
+        if re.fullmatch(r"\d[\d ]{2,8}", value) and int(value.replace(" ", "")) > 0:
+            await message.reply_text(
+                _create_package(int(value.replace(" ", ""))), parse_mode="HTML", reply_markup=MENU_KB
             )
             return
+    if not text.strip():
+        return
     fact = {
-        "date": _message_date(update.message),
+        "date": _message_date(message),
         "title": _classify_title(text),
         "gym": _detect_gym(text),
         "source_text": text,
@@ -630,22 +708,11 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
 
     if not fact["gym"]:
         try:
-            gyms = await asyncio.to_thread(_api_gyms)
+            fact["gyms"] = await asyncio.to_thread(_api_gyms)
         except Exception:
             log.exception("gym list error")
-            gyms = ["TopGym", "FitGround"]
-        rows = [[InlineKeyboardButton(g, callback_data="gym:" + g)] for g in gyms]
-        rows.append([InlineKeyboardButton("— без зала", callback_data="gym:")])
-        await update.message.reply_text(
-            _preview(fact) + "\n\n🏋 <b>В каком зале была тренировка?</b>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
-        return
-
-    await update.message.reply_text(
-        _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
-    )
+            fact["gyms"] = ["TopGym", "FitGround"]
+    await message.reply_text(**_draft_view(fact))
 
 
 async def _handle_package_callback(q, action: str) -> None:
@@ -682,27 +749,120 @@ async def _handle_package_callback(q, action: str) -> None:
         log.exception("package Telegram edit failed (session %s)", session_id)
 
 
+async def _save_draft(q, uid: int, fact: dict, *, target: int = 0, supplement: bool = False) -> None:
+    fact["revision"] = None
+    try:
+        result = await asyncio.to_thread(
+            _api_import_fact, fact, fact["include_details"],
+            target_session_id=target, supplement=supplement,
+        )
+    except Exception:
+        log.exception("Atlas fact import error")
+        view = _draft_view(fact)
+        view["text"] = "АТЛАС не подтвердил запись. Можно повторить.\n\n" + view["text"]
+        await q.edit_message_text(**view)
+        return
+
+    state = result.get("state")
+    if state in ("duplicate_date", "choose_plan", "target_unavailable"):
+        _clear_choices(fact)
+        choices = result.get("sessions", [])
+        if choices:
+            fact["choices"] = choices
+            fact["choice_state"] = state
+        view = _draft_view(fact)
+        if not choices:
+            view["text"] = "Сессия изменилась. Проверь дату и повтори запись.\n\n" + view["text"]
+        await q.edit_message_text(**view)
+        return
+
+    session_id = result.get("id")
+    if not session_id or state not in ("created", "completed_plan", "duplicate_source", "supplemented"):
+        view = _draft_view(fact)
+        view["text"] = "АТЛАС не подтвердил запись. Можно повторить.\n\n" + view["text"]
+        await q.edit_message_text(**view)
+        return
+
+    pending.pop(uid, None)
+    messages = {
+        "created": "✅ Тренировка записана в АТЛАС.",
+        "completed_plan": "✅ План отмечен выполненным. Исходный текст сохранён.",
+        "duplicate_source": "ℹ️ Это сообщение уже сохранено.",
+        "supplemented": "✅ Исходный текст добавлен к тренировке. Подходы сохранены.",
+    }
+    message = f"{messages[state]}\n<b>{_athlete_name(fact)}</b> · {_fmt_date(fact['date'])}"
+    slots = result.get("slots", 0)
+    if slots:
+        message += f"\nДобавлено упражнений: {slots}, подходов: {result.get('sets', 0)}."
+    rows = []
+    if not fact.get("client_id"):
+        rows.append([InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")])
+        if state in ("created", "completed_plan"):
+            message += "\n\n👤 Это была тренировка с тренером?"
+            rows.append(_pk_kb(session_id, fact["date"]))
+    try:
+        await q.edit_message_text(
+            message, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+        )
+    except Exception:
+        log.exception("post-save Telegram edit failed (Atlas session %s already saved)", session_id)
+
+
 async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     q = update.callback_query
-    await q.answer()
     uid = update.effective_user.id
-    action = q.data
+    action = q.data or ""
 
-    if action.startswith("gym:"):
+    if action.startswith("w:"):
+        revision, _, action = action[2:].partition(":")
         fact = pending.get(uid)
-        if not fact:
-            await q.edit_message_text("Нет данных. Перешли сообщение заново.")
+        if not fact or revision != fact.get("revision"):
+            await q.answer("Это старое превью. Используй последнее сообщение бота.")
             return
-        fact["gym"] = action[len("gym:"):] or None
-        await q.edit_message_text(
-            _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
-        )
+        await q.answer()
+        if action == "cancel":
+            pending.pop(uid, None)
+            await q.edit_message_text("❌ Отменено.")
+        elif action == "athlete" and OLGA_CLIENT_ID:
+            fact["client_id"] = 0 if fact.get("client_id") else OLGA_CLIENT_ID
+            _clear_choices(fact)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "date":
+            fact["revision"] = None
+            await q.edit_message_reply_markup(reply_markup=None)
+            await _ask_date(q.message, fact, DATE_PROMPT)
+        elif action.startswith("gym:") and fact.get("gyms") is not None:
+            choice = action.removeprefix("gym:")
+            gyms = fact["gyms"]
+            if choice == "none":
+                fact["gym"] = None
+            elif choice.isdecimal() and int(choice) < len(gyms):
+                fact["gym"] = gyms[int(choice)]
+            else:
+                return
+            del fact["gyms"]
+            await q.edit_message_text(**_draft_view(fact))
+        elif action in ("confirm:parsed", "confirm:fact") and not fact.get("choices") and "gyms" not in fact:
+            fact["include_details"] = action == "confirm:parsed"
+            await _save_draft(q, uid, fact)
+        elif action.startswith("target:"):
+            chosen = next((item for item in fact.get("choices", [])
+                           if str(item["id"]) == action.removeprefix("target:")), None)
+            if chosen:
+                await _save_draft(q, uid, fact, target=chosen["id"], supplement=chosen["status"] == "done")
         return
 
-    if action in ("pay:ask", "pay:same", "pay:other"):
-        if action == "pay:ask":
+    if action.startswith(("confirm", "gym:")) or action == "cancel":
+        await q.answer("Эта кнопка устарела.")
+        return
+    await q.answer()
+    if action in ("pay:ask", "pay:same", "pay:other", "pay:cancel"):
+        if action == "pay:cancel":
+            awaiting_amount.discard(uid)
+            await q.edit_message_text("❌ Отменено.")
+        elif action == "pay:ask":
             await _ask_paid(q.message.reply_text)
         elif action == "pay:other":
             awaiting_amount.add(uid)
@@ -720,77 +880,8 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                 await q.edit_message_text(
                     _create_package(last["amount"], last["sessions_total"]), parse_mode="HTML"
                 )
-        return
-
-    if action.startswith("pk:"):
+    elif action.startswith("pk:"):
         await _handle_package_callback(q, action)
-        return
-
-    if action == "cancel":
-        pending.pop(uid, None)
-        awaiting_amount.discard(uid)
-        await q.edit_message_text("❌ Отменено.")
-        return
-
-    if action not in ("confirm", "confirm:parsed", "confirm:fact"):
-        return
-    fact = pending.get(uid)
-    if not fact:
-        await q.edit_message_text("Нет данных. Перешли сообщение заново.")
-        return
-
-    include_details = action in ("confirm", "confirm:parsed")
-    await q.edit_message_text(
-        "⏳ Сохраняю тренировку с упражнениями в Atlas..."
-        if include_details else "⏳ Сохраняю факт тренировки в Atlas..."
-    )
-    try:
-        result = await asyncio.to_thread(_api_import_fact, fact, include_details)
-    except Exception as exc:
-        log.exception("Atlas import error")
-        await q.edit_message_text(
-            f"❌ Atlas не сохранил тренировку: {html.escape(str(exc))}", parse_mode="HTML"
-        )
-        return
-
-    pending.pop(uid, None)
-    session_id = result.get("id")
-    state = result.get("state")
-    imported_slots = result.get("slots", 0)
-    imported_sets = result.get("sets", 0)
-    details_text = (
-        f" Распознано: {imported_slots} упражнений, {imported_sets} подходов."
-        if imported_slots
-        else ""
-    )
-    kb_rows = [[InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")]]
-    if session_id is not None and state not in ("duplicate_date", "duplicate_source"):
-        message_suffix = "\n\n👤 Это была тренировка с тренером?"
-        kb_rows.append(_pk_kb(session_id, fact["date"]))
-    else:
-        message_suffix = ""
-    open_kb = InlineKeyboardMarkup(kb_rows)
-    if state == "duplicate_date":
-        message = f"ℹ️ На {_fmt_date(fact['date'])} тренировка уже есть. Дубликат не создавал."
-    elif state == "duplicate_source":
-        message = (
-            f"ℹ️ Это сообщение уже было записано за {_fmt_date(fact['date'])}."
-            + details_text
-        )
-    elif state == "completed_plan":
-        message = (
-            f"✅ Плановая тренировка отмечена выполненной за {_fmt_date(fact['date'])}; "
-            "текст сохранён." + details_text
-        )
-    else:
-        message = (
-            f"✅ <b>{html.escape(fact['title'])}</b> — записана за {_fmt_date(fact['date'])}."
-            + details_text
-        )
-    try:
-        await q.edit_message_text(message + message_suffix, parse_mode="HTML", reply_markup=open_kb)
-    except Exception:
-        log.exception("post-save Telegram edit failed (Atlas session %s already saved)", session_id)
 
 
 def main():

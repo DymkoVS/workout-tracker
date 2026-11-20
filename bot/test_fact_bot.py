@@ -76,11 +76,11 @@ class FactFirstTests(unittest.TestCase):
         self.assertIn("нижняя граница", preview)
         callbacks = [
             button.callback_data
-            for row in bot._confirm_kb(fact).inline_keyboard
+            for row in bot._draft_view(fact)["reply_markup"].inline_keyboard
             for button in row
         ]
-        self.assertIn("confirm:parsed", callbacks)
-        self.assertIn("confirm:fact", callbacks)
+        self.assertIn(f"w:{fact['revision']}:confirm:parsed", callbacks)
+        self.assertIn(f"w:{fact['revision']}:confirm:fact", callbacks)
 
     def test_health_source_id_ignores_metrics_that_can_be_refined(self):
         workout = {
@@ -208,7 +208,8 @@ class PackageMenuTests(unittest.TestCase):
     def _update(self, text):
         msg = SimpleNamespace(text=text, reply_text=AsyncMock(), date=None, forward_date=None)
         return SimpleNamespace(
-            message=msg, effective_user=SimpleNamespace(id=bot.ALLOWED_USER_ID)
+            message=msg, effective_user=SimpleNamespace(id=bot.ALLOWED_USER_ID),
+            effective_chat=SimpleNamespace(type="private"),
         ), msg
 
     def test_paid_button_without_history_asks_amount_then_creates_package(self):
@@ -236,6 +237,153 @@ class PackageMenuTests(unittest.TestCase):
         update, msg = self._update(bot.BTN_PACKAGE)
         asyncio.run(bot.handle_menu(update, None))
         self.assertIn("Пакетов оплат пока нет", msg.reply_text.call_args.args[0])
+
+
+class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        bot.pending.clear()
+        bot.awaiting_amount.clear()
+        config = patch.object(bot, "OLGA_CLIENT_ID", 87)
+        config.start()
+        self.addCleanup(config.stop)
+        self.addCleanup(bot.pending.clear)
+
+    def _update(self, **data):
+        return SimpleNamespace(
+            effective_user=SimpleNamespace(id=bot.ALLOWED_USER_ID),
+            effective_chat=SimpleNamespace(type="private"), **data,
+        )
+
+    async def _text(self, value, reply_to=None):
+        msg = SimpleNamespace(
+            text=value, reply_to_message=reply_to,
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=202)),
+            date=datetime(2026, 11, 18, 12, tzinfo=timezone.utc), forward_date=None,
+        )
+        await bot.handle_text(self._update(message=msg), None)
+        return msg
+
+    async def _tap(self, data):
+        q = SimpleNamespace(
+            data=data, answer=AsyncMock(), edit_message_text=AsyncMock(),
+            edit_message_reply_markup=AsyncMock(),
+            message=SimpleNamespace(reply_text=AsyncMock(return_value=SimpleNamespace(message_id=201))),
+        )
+        await bot.handle_callback(self._update(callback_query=q), None)
+        return q
+
+    def _button(self, action):
+        return f"w:{bot.pending[bot.ALLOWED_USER_ID]['revision']}:{action}"
+
+    async def test_second_athlete_is_per_draft_and_never_charged_to_package(self):
+        await self._text("FitGround\n1. Тяга 40×8")
+        self.assertIn("Владимир", bot._preview(bot.pending[bot.ALLOWED_USER_ID]))
+        old_confirm = self._button("confirm:fact")
+        chosen = await self._tap(self._button("athlete"))
+        self.assertIn("Ольга Шведова", chosen.edit_message_text.call_args.kwargs["text"])
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 9}) as api:
+            stale = await self._tap(old_confirm)
+            self.assertIn("старое", stale.answer.call_args.args[0])
+            api.assert_not_called()
+            saved = await self._tap(self._button("confirm:fact"))
+            request = api.call_args.args[2]
+        self.assertEqual(request["client_id"], 87)
+        self.assertEqual(request["client_login"], bot.CLIENT_LOGIN)
+        self.assertEqual(request["exercises"], [])
+        self.assertIsNone(saved.edit_message_text.call_args.kwargs["reply_markup"])
+        await self._text("FitGround\nДругая тренировка")
+        self.assertIn("Владимир", bot._preview(bot.pending[bot.ALLOWED_USER_ID]))
+
+    async def test_late_buttons_cannot_edit_or_save_new_draft(self):
+        await self._text("FitGround\n1. Старый текст 40×8")
+        old_actions = [self._button(action) for action in ("athlete", "confirm:fact", "cancel", "date")]
+        await self._text("FitGround\nНовый текст")
+        draft = bot.pending[bot.ALLOWED_USER_ID].copy()
+        with patch.object(bot, "_api") as api:
+            for action in old_actions + ["confirm:fact", "cancel", "gym:FitGround"]:
+                await self._tap(action)
+            api.assert_not_called()
+        self.assertEqual(bot.pending[bot.ALLOWED_USER_ID], draft)
+
+    async def test_corrected_date_is_bound_to_draft_and_preserves_original(self):
+        original = "  FitGround\n1. Тяга 40×8  "
+        await self._text(original)
+        before = self._button("confirm:fact")
+        await self._tap(self._button("date"))
+        await self._text("31.02.2026", SimpleNamespace(message_id=201))
+        self.assertEqual(bot.pending[bot.ALLOWED_USER_ID]["date"], "2026-11-18")
+        reply = await self._text("02.11.2026", SimpleNamespace(message_id=202))
+        self.assertIn("02.11.2026", reply.reply_text.call_args.kwargs["text"])
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 5}) as api:
+            await self._tap(before)
+            api.assert_not_called()
+            saved = await self._tap(self._button("confirm:fact"))
+        payload = api.call_args.args[2]
+        self.assertEqual(payload["date"], "2026-11-02")
+        self.assertEqual(payload["source_id"], bot._source_id("2026-11-02", original))
+        self.assertEqual(payload["source_text"], original)
+        self.assertNotIn("client_id", payload)
+        self.assertIsNotNone(saved.edit_message_text.call_args.kwargs["reply_markup"])
+
+    async def test_reply_to_old_date_prompt_leaves_new_draft_unchanged(self):
+        await self._text("FitGround\nСтарое")
+        await self._tap(self._button("date"))
+        await self._text("FitGround\nНовое")
+        draft = bot.pending[bot.ALLOWED_USER_ID].copy()
+        await self._text("02.11.2026", SimpleNamespace(message_id=201))
+        await self._text("вчера", SimpleNamespace(message_id=201, text=bot.DATE_PROMPT))
+        self.assertEqual(bot.pending[bot.ALLOWED_USER_ID], draft)
+
+    async def test_existing_session_requires_explicit_choice_and_sends_only_text(self):
+        original = "FitGround\n1. Тяга 40×8"
+        await self._text(original)
+        await self._tap(self._button("athlete"))
+        first = self._button("confirm:parsed")
+        results = [
+            {"state": "duplicate_date", "sessions": [
+                {"id": 31, "label": "Утром", "status": "done"},
+                {"id": 32, "label": "Вечером", "status": "done"},
+            ]},
+            {"state": "supplemented", "id": 32},
+        ]
+        with patch.object(bot, "_api", side_effect=results) as api:
+            choice = await self._tap(first)
+            text = choice.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("Ольга Шведова", text)
+            self.assertIn("Существующие подходы сохранятся", text)
+            await self._tap(first)
+            self.assertEqual(api.call_count, 1)
+            callback = self._button("target:32")
+            await self._tap(callback)
+            await self._tap(callback)
+            self.assertEqual(api.call_count, 2)
+        payload = api.call_args.args[2]
+        self.assertEqual(payload["target_session_id"], 32)
+        self.assertEqual(payload["source_text"], original)
+        self.assertEqual(payload["exercises"], [])
+        self.assertTrue(payload["supplement"])
+
+    async def test_apple_health_remains_with_primary_while_olga_is_selected(self):
+        await self._text("FitGround\nСиловая")
+        await self._tap(self._button("athlete"))
+        self.assertIn("Ольга", bot._preview(bot.pending[bot.ALLOWED_USER_ID]))
+        data = {
+            "date": "2026-11-18", "start_time": "11:10:00", "end_time": "12:10:00",
+            "activity_type": "traditionalStrengthTraining",
+        }
+        with patch.object(bot, "_api", return_value={"state": "matched"}) as api:
+            bot._api_import_health(data)
+        self.assertEqual(api.call_args.args[1], "/api/import/health-workout")
+        payload = api.call_args.args[2]
+        self.assertEqual(payload["client_login"], bot.CLIENT_LOGIN)
+        self.assertNotIn("client_id", payload)
+
+    async def test_group_chat_cannot_create_draft(self):
+        msg = SimpleNamespace(text="FitGround", reply_text=AsyncMock())
+        update = self._update(message=msg)
+        update.effective_chat.type = "group"
+        await bot.handle_text(update, None)
+        self.assertNotIn(bot.ALLOWED_USER_ID, bot.pending)
 
 
 if __name__ == "__main__":
