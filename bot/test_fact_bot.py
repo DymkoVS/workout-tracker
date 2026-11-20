@@ -290,7 +290,8 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["client_id"], 87)
         self.assertEqual(request["client_login"], bot.CLIENT_LOGIN)
         self.assertEqual(request["exercises"], [])
-        self.assertIsNone(saved.edit_message_text.call_args.kwargs["reply_markup"])
+        callbacks = saved.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(callbacks[0][0].callback_data, "pk:coach:olga:9:2026-11-18")
         await self._text("FitGround\nДругая тренировка")
         self.assertIn("Владимир", bot._preview(bot.pending[bot.ALLOWED_USER_ID]))
 
@@ -377,6 +378,85 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         payload = api.call_args.args[2]
         self.assertEqual(payload["client_login"], bot.CLIENT_LOGIN)
         self.assertNotIn("client_id", payload)
+
+    async def test_leading_marker_selects_olga_source_unchanged_and_date_can_change(self):
+        text = "  Ольга:\nFitGround\n1. Тяга 40×8"
+        msg = await self._text(text)
+        self.assertIn("<b>Ольга</b>", msg.reply_text.call_args.kwargs["text"])
+        await self._tap(self._button("date"))
+        await self._text("02.11.2026", SimpleNamespace(message_id=201))
+        with patch.object(bot, "_api", return_value={"state": "duplicate_source", "id": 9}) as api:
+            result = await self._tap(self._button("confirm:parsed"))
+        request = api.call_args.args[2]
+        self.assertEqual((request["client_id"], request["date"], request["source_text"]),
+                         (87, "2026-11-02", text))
+        self.assertEqual(request["source_id"], bot._source_id("2026-11-02", text))
+        self.assertEqual(request["exercises"][0]["name"], "Тяга")
+        button = result.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.callback_data, "pk:coach:olga:9:2026-11-02")
+        late = await self._text("FitGround после тренировки Ольга прислала заметку")
+        self.assertIn("<b>Владимир</b>", late.reply_text.call_args.kwargs["text"])
+
+    async def test_olga_marker_with_missing_card_never_falls_back_to_primary(self):
+        with patch.object(bot, "OLGA_CLIENT_ID", 0):
+            msg = await self._text("Ольга\nFitGround")
+        self.assertNotIn(bot.ALLOWED_USER_ID, bot.pending)
+        self.assertIn("Профиль Ольги не подключён", msg.reply_text.call_args.args[0])
+
+    async def test_package_buttons_recheck_live_owner_and_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            atlas = Path(tmp) / "atlas.db"
+            ledger = Path(tmp) / "ledger.db"
+            with sqlite3.connect(atlas) as db:
+                db.executescript(
+                    """CREATE TABLE clients(id,login,trainer_id,archived);
+                    CREATE TABLE planned_sessions(id,client_id,date,status);
+                    INSERT INTO planned_sessions VALUES(296,87,'2026-11-18','done'),
+                                                       (295,7,'2026-11-18','done');"""
+                )
+                db.executemany("INSERT INTO clients VALUES(?,?,?,?)",
+                               [(7, bot.CLIENT_LOGIN, 4, 0), (87, None, 4, 0)])
+            with patch.object(bot, "ATLAS_DB", atlas), patch.object(bot.packages, "DB_PATH", ledger):
+                conn = bot.packages.connect()
+                try:
+                    v = bot.packages.add_package(conn, 100, 3, "2026-11-01")
+                    o = bot.packages.add_package(conn, 200, 4, "2026-11-01", athlete=bot.packages.OLGA)
+                    q = SimpleNamespace(
+                        message=SimpleNamespace(text_html="Превью", reply_markup=None, reply_text=AsyncMock()),
+                        edit_message_text=AsyncMock(),
+                    )
+                    await bot._handle_package_callback(q, "pk:coach:296:2026-11-18")
+                    await bot._handle_package_callback(q, "pk:coach:olga:296:2026-11-19")
+                    self.assertEqual(q.message.reply_text.await_count, 2)
+                    self.assertEqual(bot.packages.used_count(conn, v), 0)
+                    self.assertEqual(bot.packages.used_count(conn, o), 0)
+                    await bot._handle_package_callback(q, "pk:coach:olga:296:2026-11-18")
+                    await bot._handle_package_callback(q, "pk:coach:olga:296:2026-11-18")
+                    await bot._handle_package_callback(q, "pk:coach:295:2026-11-18")
+                    self.assertEqual(bot.packages.used_count(conn, v), 1)
+                    self.assertEqual(bot.packages.used_count(conn, o), 1)
+                finally:
+                    conn.close()
+
+    async def test_olga_payment_requires_explicit_date_amount_and_total(self):
+        msg = SimpleNamespace(reply_text=AsyncMock())
+        update = self._update(message=msg)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            bot.packages, "DB_PATH", Path(tmp) / "packages.db",
+        ):
+            bot.awaiting_amount.add(bot.ALLOWED_USER_ID)
+            await bot.cmd_paid(update, SimpleNamespace(args=["olga", "1000"]))
+            self.assertNotIn(bot.ALLOWED_USER_ID, bot.awaiting_amount)
+            self.assertIn(bot.packages.OLGA_PAID_USAGE, msg.reply_text.call_args.args[0])
+            with patch.object(bot, "_create_package", wraps=bot._create_package) as add:
+                await bot.cmd_paid(update, SimpleNamespace(args=["olga", "2026-11-01", "1000", "4"]))
+                add.assert_called_once_with(1000, 4, athlete=bot.packages.OLGA, paid_at="2026-11-01")
+            conn = bot.packages.connect()
+            try:
+                self.assertIsNone(bot.packages.last_package(conn))
+                self.assertEqual(bot.packages.last_package(conn, bot.packages.OLGA)["sessions_total"], 4)
+            finally:
+                conn.close()
 
     async def test_group_chat_cannot_create_draft(self):
         msg = SimpleNamespace(text="FitGround", reply_text=AsyncMock())

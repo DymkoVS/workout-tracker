@@ -28,6 +28,7 @@ import secrets
 import sqlite3
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -82,6 +83,8 @@ OLGA_CLIENT_ID = int(os.getenv("ATLAS_OLGA_CLIENT_ID") or "0")
 if OLGA_CLIENT_ID < 0:
     raise ValueError("ATLAS_OLGA_CLIENT_ID must be a positive Atlas client ID")
 API_BASE_URL = os.getenv("ATLAS_API_BASE_URL", "http://localhost:8090").rstrip("/")
+ATLAS_DB = Path(os.getenv("ATLAS_DB", "/opt/atlas/data/coach.db"))
+OLGA_PREFIX = re.compile(r"^\s*ольга(?=$|[^\w])\s*[:,.—–-]?\s*", re.IGNORECASE)
 APP_URL = os.getenv("ATLAS_APP_URL", "https://atlas.dymko.ru").rstrip("/")
 # Совместимость со старым .env: при деплое ключ переименовывается без смены значения.
 IMPORT_API_TOKEN = os.getenv("ATLAS_IMPORT_TOKEN") or os.environ["IMPORT_API_TOKEN"]
@@ -534,12 +537,14 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
         "Перешли сюда сообщение Александры с тренировкой. Я возьму дату исходного "
         "сообщения, разберу упражнения и покажу превью. Ты выберешь: сохранить "
         "разбор или только факт с исходным текстом.\n\n"
-        "Каждое сообщение по умолчанию относится к Владимиру. Спортсмена и дату "
+        "По умолчанию спортсмен — Владимир. Пометка «Ольга» в начале текста выбирает Ольгу. "
+        "Спортсмена и дату "
         "можно изменить в превью. Для скопированного текста дата — сегодня по Москве.\n"
         "/cancel — отменить текущую запись\n"
-        "/package — оплаченные тренировки с тренером\n"
-        "/paid СУММА [КОЛ-ВО] — завести новый пакет оплаты\n\n"
-        "Команды помнить не нужно: внизу кнопки «Пакет» и «Оплатил».",
+        "/package — оплаченные тренировки Владимира\n"
+        "/package olga — оплаченные тренировки Ольги\n"
+        "/paid СУММА [КОЛ-ВО] — завести пакет Владимира\n"
+        f"{packages.OLGA_PAID_USAGE} — занести фактическую оплату Ольги.",
         reply_markup=MENU_KB,
     )
 
@@ -551,26 +556,33 @@ async def cmd_cancel(update: Update, _: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Отменено.")
 
 
-def _pk_kb(session_id, date: str) -> list[InlineKeyboardButton]:
+def _pk_kb(session_id, date: str, athlete: str) -> list[InlineKeyboardButton]:
     return [
-        InlineKeyboardButton("👤 С тренером", callback_data=f"pk:coach:{session_id}:{date}"),
-        InlineKeyboardButton("🏃 Самостоятельно", callback_data=f"pk:self:{session_id}:{date}"),
+        InlineKeyboardButton("👤 С тренером", callback_data=f"pk:coach:{athlete}:{session_id}:{date}"),
+        InlineKeyboardButton("🏃 Самостоятельно", callback_data=f"pk:self:{athlete}:{session_id}:{date}"),
     ]
 
 
-def _package_reply(result: dict, conn) -> str:
+def _package_reply(result: dict, conn, athlete: str) -> str:
     state = result["state"]
+    if state == "owner_conflict":
+        return "⚠️ В списании указан другой спортсмен. Счётчики сохранены."
     if state == "no_package":
+        guidance = (packages.OLGA_PAID_USAGE if athlete == packages.OLGA
+                    else "/paid СУММА [КОЛ-ВО]")
         return (
-            "⚠️ Открытого пакета оплат нет — тренировка в счётчик не попала.\n"
-            "Завести пакет: /paid СУММА [КОЛ-ВО]"
+            "⚠️ На дату тренировки нет подходящего открытого пакета. Списания нет.\n"
+            f"Завести пакет по фактической оплате: {guidance}"
         )
     n, total = result["used"], result["total"]
     if state == "already":
         return f"ℹ️ Уже учтена в пакете: {n} из {total}."
-    text = f"📦 Тренировка с тренером: <b>{n} из {total}</b>, осталось {total - n}."
+    owner = "Ольга" if athlete == packages.OLGA else "Владимир"
+    text = f"📦 {owner} · тренировка с тренером: <b>{n} из {total}</b>, осталось {total - n}."
     if result["closed"]:
-        text += f"\n\n🏁 Это была последняя тренировка пакета.\n\n{packages.payment_text(conn)}"
+        text += "\n\n🏁 Это была последняя тренировка пакета."
+        if athlete == packages.VLADIMIR:
+            text += f"\n\n{packages.payment_text(conn)}"
     elif n == total - 1:
         text += "\n⚠️ Следующая — последняя в пакете."
     return text
@@ -578,31 +590,51 @@ def _package_reply(result: dict, conn) -> str:
 
 BTN_PACKAGE = "📦 Пакет"
 BTN_PAID = "💳 Оплатил"
+BTN_OLGA_PACKAGE = "📦 Пакет Ольги"
 MENU_KB = ReplyKeyboardMarkup(
-    [[BTN_PACKAGE, BTN_PAID]], resize_keyboard=True, is_persistent=True
+    [[BTN_PACKAGE, BTN_PAID]] + ([[BTN_OLGA_PACKAGE]] if OLGA_CLIENT_ID else []),
+    resize_keyboard=True, is_persistent=True,
 )
 awaiting_amount: set[int] = set()
 
 
-def _create_package(amount: int, total: int = 10) -> str:
+def _create_package(
+    amount: int, total: int, *, athlete: str = packages.VLADIMIR, paid_at: str | None = None,
+) -> str:
+    if paid_at is None:
+        if athlete != packages.VLADIMIR:
+            raise ValueError("Дата оплаты Ольги обязательна")
+        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
     conn = packages.connect()
     try:
-        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
-        packages.add_package(conn, amount, total, paid_at)
-        return "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date)
+        packages.add_package(conn, amount, total, paid_at, athlete=athlete)
+        return "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date, athlete)
     finally:
         conn.close()
 
 
-async def cmd_package(update: Update, _: ContextTypes.DEFAULT_TYPE):
-    if not _auth(update):
+async def _show_package(message: Message, athlete: str) -> None:
+    if athlete == packages.OLGA:
+        awaiting_amount.discard(ALLOWED_USER_ID)
+    if athlete == packages.OLGA and not OLGA_CLIENT_ID:
+        await message.reply_text("Профиль Ольги не подключён.")
         return
     conn = packages.connect()
     try:
-        text = packages.status_text(conn, _fmt_date)
+        text = packages.status_text(conn, _fmt_date, athlete)
     finally:
         conn.close()
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=MENU_KB)
+    await message.reply_text(text, parse_mode="HTML", reply_markup=MENU_KB)
+
+
+async def cmd_package(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _auth(update):
+        return
+    args = getattr(context, "args", None) or []
+    if args not in ([], [packages.OLGA]):
+        await update.message.reply_text("Формат: /package или /package olga")
+        return
+    await _show_package(update.message, args[0] if args else packages.VLADIMIR)
 
 
 async def _ask_paid(send) -> None:
@@ -625,7 +657,7 @@ async def _ask_paid(send) -> None:
             InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel"),
         ],
     ]
-    await send("💳 Завести новый пакет оплаты?", reply_markup=InlineKeyboardMarkup(rows))
+    await send("💳 Завести новый пакет Владимира?", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -634,6 +666,27 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if not args:
         await _ask_paid(update.message.reply_text)
+        return
+    if args[0].casefold() == packages.OLGA:
+        awaiting_amount.discard(update.effective_user.id)
+        if not OLGA_CLIENT_ID:
+            await update.message.reply_text("Профиль Ольги не подключён.")
+            return
+        try:
+            _, paid_at, amount, total = args
+            paid = datetime.strptime(paid_at, "%Y-%m-%d").date()
+            if paid.isoformat() != paid_at or paid > datetime.now(MOSCOW).date():
+                raise ValueError
+            amount, total = int(amount), int(total)
+            if amount <= 0 or total <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(f"Формат: {packages.OLGA_PAID_USAGE}")
+            return
+        await update.message.reply_text(
+            _create_package(amount, total, athlete=packages.OLGA, paid_at=paid_at),
+            parse_mode="HTML", reply_markup=MENU_KB,
+        )
         return
     try:
         amount = int(args[0].replace(" ", ""))
@@ -651,10 +704,11 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_menu(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    if update.message.text == BTN_PACKAGE:
-        await cmd_package(update, _)
-    else:
+    if update.message.text == BTN_PAID:
         await _ask_paid(update.message.reply_text)
+    else:
+        athlete = packages.OLGA if update.message.text == BTN_OLGA_PACKAGE else packages.VLADIMIR
+        await _show_package(update.message, athlete)
 
 
 async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
@@ -691,17 +745,26 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
         value = text.strip()
         if re.fullmatch(r"\d[\d ]{2,8}", value) and int(value.replace(" ", "")) > 0:
             await message.reply_text(
-                _create_package(int(value.replace(" ", ""))), parse_mode="HTML", reply_markup=MENU_KB
+                _create_package(int(value.replace(" ", "")), 10), parse_mode="HTML", reply_markup=MENU_KB
             )
             return
     if not text.strip():
         return
+    marker = OLGA_PREFIX.match(text)
+    if marker and not OLGA_CLIENT_ID:
+        await message.reply_text("Профиль Ольги не подключён. Черновик не создан.")
+        return
+    workout_text = text[marker.end():] if marker else text
+    if not workout_text.strip():
+        await message.reply_text("После пометки «Ольга» добавь текст тренировки.")
+        return
     fact = {
+        "client_id": OLGA_CLIENT_ID if marker else 0,
         "date": _message_date(message),
-        "title": _classify_title(text),
-        "gym": _detect_gym(text),
+        "title": _classify_title(workout_text),
+        "gym": _detect_gym(workout_text),
         "source_text": text,
-        "parsed": parse_workout(text),
+        "parsed": parse_workout(workout_text),
     }
     fact["source_id"] = _source_id(fact["date"], text)
     pending[uid] = fact
@@ -715,28 +778,59 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
     await message.reply_text(**_draft_view(fact))
 
 
+def _package_owner_matches(session_id: int, date: str, athlete: str) -> bool:
+    client_id = OLGA_CLIENT_ID if athlete == packages.OLGA else 0
+    if athlete == packages.OLGA and not client_id:
+        return False
+    uri = ATLAS_DB.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        return db.execute(
+            """SELECT 1 FROM planned_sessions s JOIN clients c ON c.id=s.client_id
+               JOIN clients owner ON owner.login=? AND owner.archived=0
+               WHERE s.id=? AND s.date=? AND s.status='done' AND c.archived=0
+               AND c.trainer_id=owner.trainer_id
+               AND ((?=0 AND c.id=owner.id) OR (?<>0 AND c.id=? AND c.id<>owner.id))""",
+            (CLIENT_LOGIN, session_id, date, client_id, client_id, client_id),
+        ).fetchone() is not None
+
+
 async def _handle_package_callback(q, action: str) -> None:
-    try:
-        _, kind, session_id, date = action.split(":", 3)
-    except ValueError:
+    fields = action.split(":")
+    if len(fields) == 4:
+        _, kind, session_id, date = fields
+        athlete = packages.VLADIMIR  # Historical buttons were issued for Vladimir only.
+    elif len(fields) == 5:
+        _, kind, athlete, session_id, date = fields
+    else:
         return
-    conn = packages.connect()
+    if (kind not in ("coach", "self") or athlete not in packages.ATHLETES
+            or not session_id.isascii() or not session_id.isdecimal()
+            or not 0 < int(session_id) < 2**63 or session_id != str(int(session_id))):
+        return
     try:
+        owns_session = await asyncio.to_thread(_package_owner_matches, int(session_id), date, athlete)
+    except sqlite3.Error:
+        log.exception("Atlas package owner check failed (session %s)", session_id)
+        await q.message.reply_text("Не удалось проверить владельца тренировки. Списания нет.")
+        return
+    if not owns_session:
+        await q.message.reply_text("Владелец, дата или статус тренировки изменились. Списания нет.")
+        return
+    with closing(packages.connect()) as conn:
         if kind == "coach":
-            result = packages.record_session(conn, session_id, date)
-            note = _package_reply(result, conn)
+            result = packages.record_session(conn, session_id, date, athlete=athlete)
+            note = _package_reply(result, conn, athlete)
         else:
-            row = conn.execute(
-                "SELECT 1 FROM package_sessions WHERE session_id=?", (session_id,)
-            ).fetchone()
-            note = (
-                "ℹ️ Эта тренировка уже учтена в пакете с тренером."
-                if row else "🏃 Самостоятельная — в пакет не идёт."
-            )
-    finally:
-        conn.close()
-    rows = list(q.message.reply_markup.inline_keyboard[:1]) if q.message.reply_markup else []
-    if kind == "coach" and result.get("closed") and result["state"] == "recorded":
+            result = {}
+            pkg = packages.charged_package(conn, session_id)
+            if pkg is not None and pkg["athlete"] != athlete:
+                note = _package_reply({"state": "owner_conflict"}, conn, athlete)
+            else:
+                note = ("ℹ️ Эта тренировка уже учтена в пакете с тренером."
+                        if pkg is not None else "🏃 Самостоятельная — в пакет не идёт.")
+    markup = q.message.reply_markup
+    rows = [row for row in markup.inline_keyboard if any(button.url for button in row)] if markup else []
+    if athlete == packages.VLADIMIR and result.get("closed") and result["state"] == "recorded":
         rows.append([InlineKeyboardButton("💳 Оплатил — завести пакет", callback_data="pay:ask")])
     try:
         await q.edit_message_text(
@@ -797,9 +891,10 @@ async def _save_draft(q, uid: int, fact: dict, *, target: int = 0, supplement: b
     rows = []
     if not fact.get("client_id"):
         rows.append([InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")])
-        if state in ("created", "completed_plan"):
-            message += "\n\n👤 Это была тренировка с тренером?"
-            rows.append(_pk_kb(session_id, fact["date"]))
+    if state in ("created", "completed_plan", "duplicate_source"):
+        message += "\n\n👤 Это была тренировка с тренером?"
+        athlete = packages.OLGA if fact.get("client_id") else packages.VLADIMIR
+        rows.append(_pk_kb(session_id, fact["date"], athlete))
     try:
         await q.edit_message_text(
             message, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows) if rows else None,
@@ -901,7 +996,7 @@ def main():
     app.add_handler(CommandHandler("package", cmd_package))
     app.add_handler(CommandHandler("paid", cmd_paid))
     app.add_handler(
-        MessageHandler(filters.Regex(f"^({BTN_PACKAGE}|{BTN_PAID})$"), handle_menu)
+        MessageHandler(filters.Regex(f"^({BTN_PACKAGE}|{BTN_PAID}|{BTN_OLGA_PACKAGE})$"), handle_menu)
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))
