@@ -280,7 +280,7 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Владимир", bot._preview(bot.pending[bot.ALLOWED_USER_ID]))
         old_confirm = self._button("confirm:fact")
         chosen = await self._tap(self._button("athlete"))
-        self.assertIn("Ольга Шведова", chosen.edit_message_text.call_args.kwargs["text"])
+        self.assertIn("Ольга", chosen.edit_message_text.call_args.kwargs["text"])
         with patch.object(bot, "_api", return_value={"state": "created", "id": 9}) as api:
             stale = await self._tap(old_confirm)
             self.assertIn("старое", stale.answer.call_args.args[0])
@@ -349,7 +349,7 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "_api", side_effect=results) as api:
             choice = await self._tap(first)
             text = choice.edit_message_text.call_args.kwargs["text"]
-            self.assertIn("Ольга Шведова", text)
+            self.assertIn("Ольга", text)
             self.assertIn("Существующие подходы сохранятся", text)
             await self._tap(first)
             self.assertEqual(api.call_count, 1)

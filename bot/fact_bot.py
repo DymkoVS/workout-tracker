@@ -415,7 +415,7 @@ def _fmt_date(iso: str) -> str:
 
 
 def _athlete_name(fact: dict) -> str:
-    return "Ольга Шведова" if fact.get("client_id") else "Владимир"
+    return "Ольга" if fact.get("client_id") else "Владимир"
 
 
 def _preview(fact: dict) -> str:
@@ -507,7 +507,7 @@ def _draft_view(fact: dict) -> dict:
         rows.append([button("📌 Только факт", "confirm:fact")])
     settings = [button("📅 Изменить дату", "date")]
     if OLGA_CLIENT_ID:
-        other = "Владимир" if fact.get("client_id") else "Ольга Шведова"
+        other = "Владимир" if fact.get("client_id") else "Ольга"
         settings.insert(0, button(other, "athlete"))
     rows.extend((settings, [button("❌ Отмена", "cancel")]))
     return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
