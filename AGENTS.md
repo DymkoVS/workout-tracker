@@ -1,67 +1,24 @@
-# AGENTS.md
+# Правила для Codex в Workout Tracker
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+Отвечай по-русски. При первом знакомстве инвентаризируй весь репозиторий, прочитай код, конфигурацию и инструкции. Сверяй документы с реализацией и Git. Обновляй документацию вместе с изменением поведения. Мануалы храни в `docs/`. Коммить только файлы согласованной задачи. `CLAUDE.md` сохраняй как исторический источник. Порядок проверки и карта интеграций описаны в [документации для Codex](docs/codex-onboarding.md).
 
-## Stack
+## Два контура
 
-Go 1.22 · chi router · PostgreSQL 16 (pgx/pgxpool) · Go `html/template` · HTMX · PWA
+- **Исторический веб-журнал.** Go 1.22, chi, PostgreSQL 16 через pgx, Go-шаблоны, HTMX и PWA. `cmd/server/main.go` связывает `internal/config`, DB, репозитории с SQL, обработчики и middleware. Пользователи имеют роль `client` или `trainer`. Флаг `IsAdmin` независим, связи тренера с клиентами хранятся в `trainer_clients`. Сессия хранится в PostgreSQL, cookie HttpOnly, TTL скользящий 7 дней.
+- **Тренировки и шаблоны.** Workout принадлежит пользователю и содержит упорядоченные упражнения и подходы. Активный режим использует `started_at` / `ended_at` и отметку подходов. Шаблоны принадлежат тренеру. Web-часть также обслуживает историю, комментарии, фото/видео и аналитику.
+- **Шаблоны.** `renderTemplate` каждый раз разбирает `base.html`, страницу и четыре основных partials. Для HTMX используй `renderPartial` или `renderPartialWith` из `internal/handler/render.go`. Функции шаблонов собраны в `tmplFuncs`. При правках формы проверь добавление и удаление строк, переиндексацию и сохранение подходов.
+- **Рабочие адаптеры АТЛАСА.** Новые планы и факты ведутся в `~/Developer/coach` (`/opt/atlas/data/coach.db`). `bot/fact_bot.py` пишет через защищённое API АТЛАСА, читает Apple Health SQLite read-only и ведёт пакеты в отдельной `packages.db`. Obsidian и Health Report получают копии или представления фактов АТЛАСА. `bot/bot.py` с Claude API и старым импортом в PostgreSQL хранится для отката.
+- **Миграции Go.** `001`–`010` встроены в бинарник. `db.Migrate` вызывается при запуске, записывает файлы в `schema_migrations` и применяет новые по порядку, по транзакции на файл. При пустом реестре и существующей таблице `public.users` все встроенные файлы отмечаются выполненными без запуска. Compose монтирует SQL для первого initdb. Перед разрешённым релизом проверяй фактическую схему и реестр.
 
-## Common Commands
+## Инварианты адаптеров
 
-```bash
-make db        # start Postgres in Docker (required before make dev)
-make dev       # run server locally (go run ./cmd/server)
-make run       # full stack via docker compose (app + db)
-make build     # compile to ./bin/server
-make seed      # create initial admin user (go run ./cmd/seed)
-make test      # go test ./...
-make tidy      # go mod tidy
-```
+- Входящий Telegram-текст разбирается локально. Сохраняй исходный текст при обоих вариантах подтверждения, стабильный ID импорта, возможность записать только факт и защиту слотов существующего плана. Backfill по умолчанию только читает. Запись требует явных ID и допускается лишь при разборе без предупреждений.
+- Apple Health остаётся источником метрик. Только два силовых типа, время и дата по существующему контракту. АТЛАС привязывает метрики к единственной подходящей выполненной сессии. Бот сохраняет состояние напоминаний вне Git и не создаёт тренировку по данным часов.
+- Списание пакета начинается после отдельного выбора «с тренером». Ключ идемпотентности — ID сессии АТЛАСА. Учёт оплат и списаний остаётся в SQLite бота. Не выводи платёжные реквизиты, секреты, исходные сообщения, медицинские данные и содержимое авторизационных файлов.
 
-Local server binds to `:8080`. Requires `DATABASE_URL` env var (or defaults to `postgres://workout:workout_secret@localhost:5432/workout_tracker?sslmode=disable`). Copy `.env.example` to `.env` and source it.
+## Проверка и полномочия
 
-## Architecture
-
-### Entry point
-
-`cmd/server/main.go` wires all dependencies manually: config → DB pool → repositories → handlers → middleware → chi router. No DI framework.
-
-### Layer structure
-
-| Layer | Package | Role |
-|---|---|---|
-| Config | `internal/config` | Reads env vars with defaults |
-| DB | `internal/db` | Opens `pgxpool.Pool`; no ORM |
-| Models | `internal/model` | Plain Go structs — no DB tags |
-| Repositories | `internal/repository` | Raw SQL via pgx; one file per domain |
-| Handlers | `internal/handler` | HTTP handlers; call repos directly |
-| Middleware | `internal/middleware` | `RequireAuth` and `RequireAdmin` chi middleware |
-| Session | `internal/session` | Cookie + Postgres `sessions` table, 7-day TTL |
-| Templates | `web/templates` | Go `html/template`; always parsed fresh per request |
-
-### Auth & roles
-
-- Two roles: `trainer` and `client` (checked via `user.Role`).
-- Admin flag (`user.IsAdmin`) is independent of role; grants access to `/admin/*` routes.
-- Session ID is stored in an `HttpOnly` cookie. On each request `RequireAuth` resolves session → user from DB.
-
-### Templates
-
-`renderTemplate` in `internal/handler/render.go` always loads `base.html` + the target page + all four workout partials (`exercise_block`, `exercise_row`, `set_row`, `active_set_row`). Custom template funcs are all defined in `tmplFuncs` in the same file (e.g. `formatTonnage`, `workoutDuration`, `wellbeingEmoji`, `dict`, `iterate`).
-
-HTMX partials use `renderPartial`, which parses only the target partial file and executes the named template matching `filepath.Base(name)`.
-
-### Migrations
-
-SQL files in `migrations/` are numbered sequentially (`001_init.sql` … `005_active_session.sql`). Docker Compose mounts them into `/docker-entrypoint-initdb.d` so they run automatically on a fresh DB container. There is **no runtime migration runner** — apply new migrations manually or recreate the container.
-
-### Deployment
-
-Push to `master` → GitHub Actions (`.github/workflows/deploy.yml`) → SSH into server → `git pull && docker compose up --build -d`.
-
-## Key Domain Concepts
-
-- **Workout** — belongs to a user, optionally supervised by a trainer; contains ordered `WorkoutExercise` entries each with `Set` rows (weight, reps, RPE, rest).
-- **Template** (`WorkoutTemplate`) — trainer-owned workout blueprint with typed exercises; can be applied to create a new workout for a client.
-- **Active session** — a workout can be started (`started_at`) and finished (`ended_at`); the `/workouts/{id}/active` screen lets clients tick off sets in real time.
-- **Trainer–client relationship** — many-to-many via `trainer_clients` table; trainers see only their assigned clients.
+1. Перед изменением прочитай вызывающий код и контракты зависимостей. Проверь `git status`. Сохраняй существующие локальные материалы. Переход в АТЛАС, изменения связанных проектов, работа с Dashboard и перенос на VPS требуют отдельной задачи.
+2. Локально сначала запускай `go vet ./...`, изолированный Go-прогон и Python unittest по командам из [документации](docs/codex-onboarding.md#локальная-проверка). Репозиторный `TestMain` делает DROP/CREATE для указанной БД. Полный Go-прогон — только на одноразовом локальном PostgreSQL с явным `TEST_DATABASE_URL`.
+3. Подключение к рабочим БД, деплой, миграции, перезапуск служб, polling бота, запуск cron/launchd, внешние отправки и push — только по отдельному разрешению. `scripts/db.sh` исполняет SQL по SSH на VPS. `scripts/export_obsidian.py` без `--from-json` вызывает удалённый экспорт даже при `--dry-run`.
+4. Push кода в `master` может запустить legacy-деплой. Бот, серверный экспорт и АТЛАС выпускаются отдельно. При разрешённом деплое сверь фактические пути и Compose с серверной конфигурацией, сохрани резервные копии затрагиваемых файлов и состояния, используй абсолютные локальные пути в SSH-пайпах. После замены проверь `wc -l`, статус нужной службы или контейнера и безопасный HTTP-отклик. Проверки с записью или отправкой требуют разрешения.
