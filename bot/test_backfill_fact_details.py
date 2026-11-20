@@ -18,6 +18,7 @@ class BackfillFactDetailsTests(unittest.TestCase):
     def test_only_nonempty_warning_free_parse_is_safe(self):
         self.assertTrue(backfill.safe_to_apply({"exercises": [{"name": "Тяга"}], "warnings": []}))
         self.assertFalse(backfill.safe_to_apply({"exercises": [], "warnings": []}))
+        self.assertFalse(backfill.safe_to_apply({"exercises": [{"name": "Тяга"}], "text_only": ["50, 75, 100"]}))
         self.assertFalse(backfill.safe_to_apply({"exercises": [{"name": "Тяга"}], "warnings": ["сомнение"]}))
 
 

@@ -23,7 +23,7 @@ DEFAULT_DB = "/opt/atlas/data/coach.db"
 
 
 def safe_to_apply(parsed: dict) -> bool:
-    return bool(parsed.get("exercises")) and not parsed.get("warnings")
+    return bool(parsed.get("exercises")) and not (parsed.get("warnings") or parsed.get("text_only"))
 
 
 def read_fact_only(db_path: str) -> list[dict]:

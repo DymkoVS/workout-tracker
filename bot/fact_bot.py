@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Telegram-бот fact-first записи и Apple Health → АТЛАС сверки.
 
-Поток: переслать текст Александры → проверить дату/зал/название → один тап
+Поток: переслать текст Александры → выбрать спортсмена → проверить дату и зал →
 «Записать». Бот сохраняет выполненную сессию и исходный текст; упражнения и
 подходы не выдумывает. Дата нативного forward берётся из исходного сообщения,
 для обычного текста — московская дата сообщения боту.
@@ -98,8 +98,8 @@ HEALTH_RECONCILE_STATE = Path(
 )
 STRENGTH_TYPES = ("traditionalStrengthTraining", "functionalStrengthTraining")
 
-# pending[telegram_user_id] = минимальный факт, ожидающий подтверждения.
-pending: dict[int, dict] = {}
+# Ключ черновика — (пользователь, исходное сообщение Telegram).
+pending: dict[tuple[int, int], dict] = {}
 
 
 def _auth(update: Update) -> bool:
@@ -130,6 +130,17 @@ def _api(method: str, path: str, payload: dict | None = None) -> dict:
 
 def _api_gyms() -> list[str]:
     return _api("GET", "/api/import/gyms").get("gyms", [])
+
+
+def _known_exercises() -> set[str]:
+    uri = ATLAS_DB.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        return {row[0] for row in db.execute("""
+            SELECT normalized_name FROM exercises WHERE kind <> ''
+            UNION
+            SELECT a.normalized_alias FROM exercise_aliases a
+            JOIN exercises e ON e.id = a.exercise_id WHERE e.kind <> ''
+        """)}
 
 
 def _api_import_fact(
@@ -165,6 +176,7 @@ def _api_import_fact(
             "source_id": fact["source_id"],
             "source_system": fact.get("source_system", "telegram-bot"),
             "source_text": fact["source_text"],
+            "explicit_actions": True,
             "author_name": AUTHOR_NAME,
             "exercises": exercises,
         },
@@ -423,48 +435,28 @@ def _athlete_name(fact: dict) -> str:
 def _preview(fact: dict) -> str:
     parsed = fact.get("parsed") or {}
     exercises = parsed.get("exercises") or []
+    source_block = []
     if exercises:
-        set_count = sum(len(exercise.get("sets", [])) for exercise in exercises)
-        details = [
-            f"🧩 <b>Парсер:</b> {len(exercises)} упражнений, {set_count} подходов",
-        ]
+        set_count = sum(len(exercise["sets"]) for exercise in exercises)
+        source_block.append(f"🧩 <b>Парсер:</b> {len(exercises)} упражнений, {set_count} подходов")
+        for index, exercise in enumerate(exercises[:8], 1):
+            summary = compact_set_summary(exercise.get("sets", []))[:100]
+            source_block.append(
+                f"{index}. <b>{html.escape(exercise['name'][:160])}</b> — {html.escape(summary)}"
+            )
+        if len(exercises) > 8:
+            source_block.append(f"Ещё упражнений: {len(exercises) - 8}.")
         if parsed.get("estimated_sets"):
-            details.append(
-                f"≈ {parsed['estimated_sets']} подходов содержат диапазон; "
-                "для цифр взята нижняя граница"
-            )
-        details.append("")
-        for index, exercise in enumerate(exercises[:12], 1):
-            summary = compact_set_summary(exercise.get("sets", []))
-            details.append(
-                f"{index}. <b>{html.escape(exercise['name'])}</b> — {html.escape(summary)}"
-            )
-        warnings = parsed.get("warnings") or []
-        if warnings:
-            details.extend(
-                [
-                    "",
-                    f"⚠️ Не уверен в {len(warnings)} фрагм.: они не попадут в подходы, "
-                    "но останутся в исходном тексте.",
-                ]
-            )
-        details.extend(
-            [
-                "",
-                "Исходное сообщение тоже сохраню. Если разбор выглядит верно — "
-                "записывай с упражнениями; иначе сохрани только факт.",
-            ]
-        )
-        source_block = details
+            source_block.append("≈ Диапазоны и условные единицы останутся в тексте и заметках к подходам.")
     else:
-        source = fact["source_text"]
-        if len(source) > 1200:
-            source = source[:1200].rstrip() + "…"
-        source_block = [
-            "Парсер не нашёл достаточно уверенных подходов. Сохраню факт и исходный текст.",
-            "",
-            f"<pre>{html.escape(source)}</pre>",
-        ]
+        source_block.append("Уверенных подходов нет. Можно сохранить тренировку с исходным текстом.")
+
+    text_only = parsed.get("text_only", [])
+    if text_only:
+        source_block.extend(("", f"Требуют просмотра исходника: {len(text_only)} строк."))
+        for line in text_only[:3]:
+            source_block.append(f"<pre>{html.escape(line[:140] + ('…' if len(line) > 140 else ''))}</pre>")
+    source_block.extend(("", "Полный исходный текст сохранится в АТЛАСЕ."))
     return "\n".join(
         [
             f"📌 <b>{html.escape(fact['title'])}</b>",
@@ -484,6 +476,19 @@ def _draft_view(fact: dict) -> dict:
 
     def button(label: str, action: str) -> InlineKeyboardButton:
         return InlineKeyboardButton(label, callback_data=f"w:{revision}:{action}")
+
+    if "client_id" not in fact:
+        text = "Чья это тренировка?"
+        rows = [[button("Владимир", "athlete:vladimir")]]
+        if OLGA_CLIENT_ID:
+            label = "Ольга · по пометке" if fact["marked_olga"] else "Ольга"
+            rows[0].append(button(label, "athlete:olga"))
+        elif fact["marked_olga"]:
+            text += "\nПрофиль Ольги не подключён."
+        # Короткий контекст отличает два открытых одновременно сообщения.
+        text += f"\n\n{html.escape(fact['title'])} · {_fmt_date(fact['date'])}"
+        rows.append([button("Отмена", "cancel")])
+        return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
 
     text = _preview(fact)
     rows = []
@@ -505,7 +510,7 @@ def _draft_view(fact: dict) -> dict:
         text += (
             "\n\nНа эту дату уже есть выполненная тренировка. Выбери, куда добавить "
             "исходный текст. Затем проверь спортсмена, дату и сессию."
-            if supplement else "\n\nНа эту дату несколько планов. Выбери выполненный."
+            if supplement else "\n\nНа эту дату есть план. Подтверди, какой план отметить выполненным."
         )
         for session in choices:
             label = session["label"][:42] or "Тренировка"
@@ -517,12 +522,13 @@ def _draft_view(fact: dict) -> dict:
         rows.append([button("— без зала", "gym:none")])
     else:
         if fact["parsed"].get("exercises"):
-            rows.append([button("✅ С упражнениями", "confirm:parsed")])
-        rows.append([button("📌 Только факт", "confirm:fact")])
+            rows.append([button("✅ Сохранить с разобранными подходами", "confirm:parsed")])
+        rows.append([button("📌 Сохранить только факт и текст", "confirm:fact")])
     settings = [button("📅 Изменить дату", "date")]
+    if "gyms" not in fact:
+        settings.append(button("Изменить зал", "choose-gym"))
     if OLGA_CLIENT_ID:
-        other = "Владимир" if fact.get("client_id") else "Ольга"
-        settings.insert(0, button(other, "athlete"))
+        settings.insert(0, button("Сменить спортсмена", "athlete"))
     rows.extend((settings, [button("❌ Отмена", "cancel")]))
     return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
 
@@ -537,6 +543,14 @@ DATE_PROMPT = "Ответь на это сообщение датой в фор�
 DATE_RETRY = "Укажи прошедшую или сегодняшнюю дату в формате ДД.ММ.ГГГГ."
 
 
+async def _choose_gym(fact: dict) -> None:
+    try:
+        fact["gyms"] = await asyncio.to_thread(_api_gyms)
+    except Exception:
+        log.exception("gym list error")
+        fact["gyms"] = ["TopGym", "FitGround"]
+
+
 async def _ask_date(message: Message, fact: dict, text: str) -> None:
     prompt = await message.reply_text(text, reply_markup=ForceReply())
     fact["date_prompt"] = prompt.message_id
@@ -546,12 +560,9 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     await update.message.reply_text(
-        "Перешли сюда сообщение Александры с тренировкой. Я возьму дату исходного "
-        "сообщения, разберу упражнения и покажу превью. Ты выберешь: сохранить "
-        "разбор или только факт с исходным текстом.\n\n"
-        "По умолчанию спортсмен — Владимир. Пометка «Ольга» в начале текста выбирает Ольгу. "
-        "Спортсмена и дату "
-        "можно изменить в превью. Для скопированного текста дата — сегодня по Москве.\n"
+        "Перешли сообщение Александры и выбери спортсмена. Затем проверь дату, "
+        "зал и разбор перед сохранением. Пометка «Ольга» подскажет выбор. "
+        "Дата скопированного текста — сегодня по Москве.\n\n"
         "/cancel — отменить текущую запись\n"
         "/package — оплаченные тренировки Владимира\n"
         "/package olga — оплаченные тренировки Ольги\n"
@@ -564,8 +575,13 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    pending.pop(update.effective_user.id, None)
-    await update.message.reply_text("Отменено.")
+    uid = update.effective_user.id
+    key = next((key for key in reversed(pending) if key[0] == uid), None)
+    if key is not None and not pending[key].get("saving"):
+        del pending[key]
+        await update.message.reply_text("Последний черновик отменён.")
+    else:
+        await update.message.reply_text("Нет черновика, который можно отменить.")
 
 
 def _pk_kb(session_id, date: str, athlete: str) -> list[InlineKeyboardButton]:
@@ -731,9 +747,10 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     message = update.message
     text = message.text or ""
-    fact = pending.get(uid)
     reply = getattr(message, "reply_to_message", None)
-    if fact and reply and reply.message_id == fact.get("date_prompt"):
+    fact = next((fact for (owner, _), fact in pending.items()
+                 if owner == uid and reply and reply.message_id == fact.get("date_prompt")), None)
+    if fact:
         try:
             corrected = datetime.strptime(text.strip(), "%d.%m.%Y").date()
             if corrected > datetime.now(MOSCOW).date():
@@ -763,30 +780,20 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not text.strip():
         return
     marked_olga, workout_text = split_athlete_marker(text)
-    if marked_olga and not OLGA_CLIENT_ID:
-        await message.reply_text("Профиль Ольги не подключён. Черновик не создан.")
-        return
     if not workout_text.strip():
         await message.reply_text("После пометки «Ольга» добавь текст тренировки.")
         return
     fact = {
-        "client_id": OLGA_CLIENT_ID if marked_olga else 0,
+        "marked_olga": marked_olga,
         "date": _message_date(message),
         "title": _classify_title(workout_text),
         "gym": _detect_gym(workout_text),
         "source_text": text,
-        "parsed": parse_workout(workout_text),
+        "workout_text": workout_text,
     }
     fact["source_id"] = _source_id(fact["date"], text)
-    pending[uid] = fact
-
-    if not fact["gym"]:
-        try:
-            fact["gyms"] = await asyncio.to_thread(_api_gyms)
-        except Exception:
-            log.exception("gym list error")
-            fact["gyms"] = ["TopGym", "FitGround"]
-    await message.reply_text(**_draft_view(fact))
+    pending[uid, message.message_id] = fact
+    await message.reply_text(**_draft_view(fact), quote=True)
 
 
 def _package_owner_matches(session_id: int, date: str, athlete: str) -> bool:
@@ -854,20 +861,22 @@ async def _handle_package_callback(q, action: str) -> None:
         log.exception("package Telegram edit failed (session %s)", session_id)
 
 
-async def _save_draft(q, uid: int, fact: dict, *, target: int = 0, supplement: bool = False) -> None:
-    fact["revision"] = None
+async def _save_draft(q, key: tuple[int, int], fact: dict, *, target: int = 0, supplement: bool = False) -> None:
+    fact["saving"] = True
     try:
         result = await asyncio.to_thread(
             _api_import_fact, fact, fact["include_details"],
             target_session_id=target, supplement=supplement,
         )
     except Exception:
+        fact.pop("saving", None)
         log.exception("Atlas fact import error")
         view = _draft_view(fact)
         view["text"] = "АТЛАС не подтвердил запись. Можно повторить.\n\n" + view["text"]
         await q.edit_message_text(**view)
         return
 
+    fact.pop("saving", None)
     state = result.get("state")
     if state in ("duplicate_date", "choose_plan", "target_unavailable"):
         _clear_choices(fact)
@@ -888,7 +897,7 @@ async def _save_draft(q, uid: int, fact: dict, *, target: int = 0, supplement: b
         await q.edit_message_text(**view)
         return
 
-    pending.pop(uid, None)
+    pending.pop(key, None)
     messages = {
         "created": "✅ Тренировка записана в АТЛАС.",
         "completed_plan": "✅ План отмечен выполненным. Исходный текст сохранён.",
@@ -899,10 +908,17 @@ async def _save_draft(q, uid: int, fact: dict, *, target: int = 0, supplement: b
     slots = result.get("slots", 0)
     if slots:
         message += f"\nДобавлено упражнений: {slots}, подходов: {result.get('sets', 0)}."
+        remaining = len(fact["parsed"]["text_only"])
+        if remaining:
+            message += f"\nСтрок с неразобранными деталями в исходнике: {remaining}."
+    elif state in ("created", "completed_plan"):
+        message += "\nИсходный текст сохранён. Новых подходов не добавлено."
     rows = []
     if not fact.get("client_id"):
         rows.append([InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")])
-    if state in ("created", "completed_plan", "duplicate_source"):
+    if state in ("created", "completed_plan") or (
+        state == "duplicate_source" and result.get("source_kind") != "supplement" and not supplement
+    ):
         message += "\n\n👤 Это была тренировка с тренером?"
         athlete = packages.OLGA if fact.get("client_id") else packages.VLADIMIR
         rows.append(_pk_kb(session_id, fact["date"], athlete))
@@ -923,22 +939,53 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
 
     if action.startswith("w:"):
         revision, _, action = action[2:].partition(":")
-        fact = pending.get(uid)
-        if not fact or revision != fact.get("revision"):
-            await q.answer("Это старое превью. Используй последнее сообщение бота.")
+        key = next((key for key, fact in pending.items()
+                    if key[0] == uid and revision == fact.get("revision")), None)
+        if key is None:
+            await q.answer("Это старое превью. Используй последнее превью этого черновика.")
             return
+        fact = pending[key]
+        if action == "athlete:olga" and not OLGA_CLIENT_ID:
+            await q.answer("Профиль Ольги не подключён.")
+            return
+        choosing = "client_id" not in fact
+        if choosing != (action in ("athlete:vladimir", "athlete:olga")) and action != "cancel":
+            await q.answer("Сначала подтверди спортсмена." if choosing else "Эта кнопка устарела.")
+            return
+        if action in ("confirm:parsed", "confirm:fact") and (
+            "gyms" in fact or fact.get("choices")
+            or (action == "confirm:parsed" and not fact["parsed"]["exercises"])
+        ):
+            await q.answer("Сначала закончи выбор в превью.")
+            return
+        fact["revision"] = None
         await q.answer()
         if action == "cancel":
-            pending.pop(uid, None)
+            del pending[key]
             await q.edit_message_text("❌ Отменено.")
-        elif action == "athlete" and OLGA_CLIENT_ID:
-            fact["client_id"] = 0 if fact.get("client_id") else OLGA_CLIENT_ID
+        elif choosing:
+            fact["client_id"] = OLGA_CLIENT_ID if action == "athlete:olga" else 0
+            if "parsed" not in fact:
+                try:
+                    known = await asyncio.to_thread(_known_exercises)
+                except sqlite3.Error:
+                    log.exception("exercise catalog error")
+                    known = set()
+                fact["parsed"] = parse_workout(fact["workout_text"], known)
+                if not fact["gym"]:
+                    await _choose_gym(fact)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "athlete":
+            del fact["client_id"]
             _clear_choices(fact)
             await q.edit_message_text(**_draft_view(fact))
         elif action == "date":
-            fact["revision"] = None
             await q.edit_message_reply_markup(reply_markup=None)
             await _ask_date(q.message, fact, DATE_PROMPT)
+        elif action == "choose-gym":
+            _clear_choices(fact)
+            await _choose_gym(fact)
+            await q.edit_message_text(**_draft_view(fact))
         elif action.startswith("gym:") and fact.get("gyms") is not None:
             choice = action.removeprefix("gym:")
             gyms = fact["gyms"]
@@ -950,9 +997,9 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                 return
             del fact["gyms"]
             await q.edit_message_text(**_draft_view(fact))
-        elif action in ("confirm:parsed", "confirm:fact") and not fact.get("choices") and "gyms" not in fact:
+        elif action in ("confirm:parsed", "confirm:fact"):
             fact["include_details"] = action == "confirm:parsed"
-            await _save_draft(q, uid, fact)
+            await _save_draft(q, key, fact)
         elif action.startswith("target:"):
             chosen = next((item for item in fact.get("choices", [])
                            if str(item["id"]) == action.removeprefix("target:")), None)
@@ -960,12 +1007,12 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                 fact["supplement_target"] = chosen
                 await q.edit_message_text(**_draft_view(fact))
             elif chosen:
-                await _save_draft(q, uid, fact, target=chosen["id"])
+                await _save_draft(q, key, fact, target=chosen["id"])
         elif action == "change-target" and fact.get("supplement_target"):
             del fact["supplement_target"]
             await q.edit_message_text(**_draft_view(fact))
         elif action == "confirm-supplement" and fact.get("supplement_target"):
-            await _save_draft(q, uid, fact, target=fact["supplement_target"]["id"], supplement=True)
+            await _save_draft(q, key, fact, target=fact["supplement_target"]["id"], supplement=True)
         return
 
     if action.startswith(("confirm", "gym:")) or action == "cancel":
