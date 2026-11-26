@@ -7,7 +7,9 @@
 
 set -euo pipefail
 
-SERVER="root@89.127.216.143"
+# При блокировке прямого SSH используй алиас из ~/.ssh/config:
+# WORKOUT_BOT_SSH_TARGET=eu-via-ct bash bot/deploy.sh
+SERVER="${WORKOUT_BOT_SSH_TARGET:-root@89.127.216.143}"
 REMOTE="/opt/workout-bot"
 LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
