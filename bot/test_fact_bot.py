@@ -82,18 +82,26 @@ class FactFirstTests(unittest.TestCase):
         self.assertIn(f"w:{fact['revision']}:confirm:parsed", callbacks)
         self.assertIn(f"w:{fact['revision']}:confirm:fact", callbacks)
 
-    def test_catalog_reads_only_classified_targets_and_aliases(self):
+    def test_catalog_includes_clean_unclassified_and_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             atlas = Path(tmp) / "atlas.db"
             with sqlite3.connect(atlas) as db:
                 db.executescript("""
                     CREATE TABLE exercises(id,normalized_name,kind);
                     CREATE TABLE exercise_aliases(normalized_alias,exercise_id);
-                    INSERT INTO exercises VALUES (1,'жим ногами','compound'), (2,'суперсет','');
-                    INSERT INTO exercise_aliases VALUES ('платформа',1), ('старая связка',2);
+                    INSERT INTO exercises VALUES
+                        (1,'жим ногами','compound'), (2,'суперсет',''),
+                        (3,'разгибания сидя',''), (4,'жим 15-12-10-10',''),
+                        (5,'отжуманя от пола','');
+                    INSERT INTO exercise_aliases VALUES
+                        ('платформа',1), ('старая связка',2),
+                        ('разгибания сидя вариант',3), ('жим вариант',4);
                 """)
             with patch.object(bot, "ATLAS_DB", atlas):
-                self.assertEqual(bot._known_exercises(), {"жим ногами", "платформа"})
+                self.assertEqual(bot._known_exercises(), {
+                    "жим ногами", "разгибания сидя", "отжуманя от пола",
+                    "платформа", "разгибания сидя вариант",
+                })
 
     def test_health_source_id_ignores_metrics_that_can_be_refined(self):
         workout = {

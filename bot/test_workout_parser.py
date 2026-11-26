@@ -125,6 +125,23 @@ class WorkoutParserTests(unittest.TestCase):
         got = parser.parse_workout("Владимир, завтра тренировка в 10 в Фит")
         self.assertEqual(got["exercises"], [])
 
+    def test_multiplication_variants_are_accepted(self):
+        got = parser.parse_workout(
+            "1. Платформа 22×15, 27×15, 30*15, 36*12\n"
+            "2. Тяга б/в*15, 20·12, 25•10, 30 X 8"
+        )
+        self.assertEqual([x["name"] for x in got["exercises"]], ["Платформа", "Тяга"])
+        self.assertEqual([s["weight"] for s in got["exercises"][0]["sets"]],
+                         [22, 27, 30, 36])
+        self.assertEqual([s["weight"] for s in got["exercises"][1]["sets"]],
+                         [None, 20, 25, 30])
+        self.assertEqual(got["warnings"], [])
+
+    def test_asterisk_is_not_confused_with_bullet(self):
+        got = parser.parse_workout("• заметка\n1. Платформа 40×10")
+        self.assertEqual([x["name"] for x in got["exercises"]], ["Платформа"])
+        self.assertIn("• заметка", got["text_only"])
+
     def test_telegram_export_metadata_is_ignored(self):
         got = parser.parse_workout("""Telegram message6266 · 15 August 2026, 20:28:02 · Александра
 Тренировка Full Body

@@ -14,8 +14,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 try:
+    from exercise_catalog import load_known_exercises
     from workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 except ModuleNotFoundError:  # pragma: no cover
+    from bot.exercise_catalog import load_known_exercises
     from bot.workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 
 
@@ -55,9 +57,9 @@ def read_fact_only(db_path: str) -> list[dict]:
         db.close()
 
 
-def parse_row(row: dict) -> dict:
+def parse_row(row: dict, known_names: set[str] | None = None) -> dict:
     _, workout_text = split_athlete_marker(row.get("source_text") or "")
-    parsed = parse_workout(workout_text)
+    parsed = parse_workout(workout_text, known_names)
     return {
         **row,
         "parsed": parsed,
@@ -149,7 +151,8 @@ def main() -> int:
     if args.expect_counts and len(args.apply_session) != 1:
         parser.error("--expect-counts requires exactly one --apply-session")
 
-    items = [parse_row(row) for row in read_fact_only(args.db)]
+    known_names = load_known_exercises(args.db)
+    items = [parse_row(row, known_names) for row in read_fact_only(args.db)]
     if not args.apply_session:
         print(json.dumps([public_report(item) for item in items], ensure_ascii=False, indent=2))
         return 0

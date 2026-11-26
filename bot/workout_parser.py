@@ -13,6 +13,9 @@ from typing import Any
 
 
 _NUMBER = r"\d+(?:[.,]\d+)?"
+# Telegram приходит с разными знаками умножения: ×, x, х, *, ·, •, ✕.
+_MULTIPLY = r"[×xхX*·•∗✕]"
+_MULTIPLY_BETWEEN_DIGITS_RE = re.compile(rf"(?<=\d)\s*{_MULTIPLY}\s*(?=\d)")
 _TOKEN_RE = re.compile(
     rf"""
     (?P<whole>
@@ -23,10 +26,10 @@ _TOKEN_RE = re.compile(
        (?:\s*(?:кг\s*)?[-–—]\s*(?P<whi>{_NUMBER})\s*(?:кг)?)?
        \s*(?P<unit>кг|к(?:уб(?:а|ов)?)?|плюх(?:а|и)?|зам(?:ок|ка|ков))?
       )
-      \s*[×xх]\s*
+      \s*{_MULTIPLY}\s*
       (?:(?P<upto>до\s*)?(?P<rlo>\d+)(?:\s*[-–—]\s*(?P<rhi>\d+))?|(?P<failure>отказ\w*))
 
-      (?:\s*(?:[×xх]\s*(?P<count>\d+)|\(\s*(?P<count_paren>\d+)\s*\)))?
+      (?:\s*(?:{_MULTIPLY}\s*(?P<count>\d+)|\(\s*(?P<count_paren>\d+)\s*\)))?
     )
     """,
     re.IGNORECASE | re.VERBOSE,
@@ -171,7 +174,8 @@ def _segments(lines: list[str]) -> tuple[list[tuple[str, int]], set[int]]:
     text_only: set[int] = set()
     current_superset = False
     for index, original in enumerate(lines):
-        line = _SPACE_RE.sub(" ", original.replace("✕", "×")).strip()
+        line = _MULTIPLY_BETWEEN_DIGITS_RE.sub("×", original).replace("✕", "×")
+        line = _SPACE_RE.sub(" ", line).strip()
         if not line or _TELEGRAM_META_RE.match(line) or line.casefold().startswith("тренировк"):
             continue
         numbered = _NUMBERED_RE.match(line)

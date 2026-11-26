@@ -39,6 +39,15 @@ class BackfillFactDetailsTests(unittest.TestCase):
         self.assertEqual(body["source_text"], item["source_text"])
         self.assertEqual(len(body["exercises"][0]["sets"]), 2)
 
+    def test_backfill_uses_the_same_catalog_as_the_bot(self):
+        row = {
+            "id": 1, "date": "2026-11-26", "client_id": 8, "client_login": None,
+            "label": "Тренировка", "gym": "", "source_system": "telegram-bot",
+            "source_workout_id": "x", "source_text": "Ольга:\n1. Неизвестное 40×8",
+        }
+        self.assertFalse(backfill.parse_row(row, {"известное"})["safe"])
+        self.assertTrue(backfill.parse_row(row, {"неизвестное"})["safe"])
+
     def test_unconfigured_owner_rejected_before_api_request(self):
         env = {"ATLAS_CLIENT_LOGIN": "primary", "ATLAS_IMPORT_TOKEN": "test"}
         with patch.dict(os.environ, env, clear=True), patch.object(backfill, "load_dotenv"), patch.object(

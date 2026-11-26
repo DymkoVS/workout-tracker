@@ -14,7 +14,7 @@
 АТЛАС только силовые тренировки и один раз напоминает о несопоставленных.
 
 На сервере: /opt/workout-bot/fact_bot.py
-Деплой:    /Users/vladimir/Developer/workout-tracker/bot/deploy.sh
+Деплой:    bash bot/deploy.sh из каталога рабочей ветки
 """
 
 import asyncio
@@ -53,9 +53,11 @@ from telegram.ext import (
 
 try:  # На VPS модули рядом со скриптом; в unittest репозиторий — namespace package.
     import packages
+    from exercise_catalog import load_known_exercises
     from workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 except ModuleNotFoundError:  # pragma: no cover - зависит только от способа запуска
     from bot import packages
+    from bot.exercise_catalog import load_known_exercises
     from bot.workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 
 _DIR = Path(__file__).parent
@@ -133,14 +135,7 @@ def _api_gyms() -> list[str]:
 
 
 def _known_exercises() -> set[str]:
-    uri = ATLAS_DB.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
-        return {row[0] for row in db.execute("""
-            SELECT normalized_name FROM exercises WHERE kind <> ''
-            UNION
-            SELECT a.normalized_alias FROM exercise_aliases a
-            JOIN exercises e ON e.id = a.exercise_id WHERE e.kind <> ''
-        """)}
+    return load_known_exercises(ATLAS_DB)
 
 
 def _api_import_fact(
