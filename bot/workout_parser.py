@@ -2,9 +2,8 @@
 
 Парсер намеренно не пытается понимать любой свободный текст. Он извлекает
 только нумерованные упражнения и явную запись вида ``вес×повторы[×подходы]``.
-Диапазоны сохраняются в заметке, а для числовой аналитики используется нижняя
-граница — это не завышает выполненный результат. Исходное сообщение всегда
-остаётся в комментарии Atlas.
+Диапазоны сохраняются в заметке без подстановки точного числа.
+Исходное сообщение всегда остаётся в комментарии АТЛАСА.
 """
 
 from __future__ import annotations
@@ -14,6 +13,9 @@ from typing import Any
 
 
 _NUMBER = r"\d+(?:[.,]\d+)?"
+# Telegram приходит с разными знаками умножения: ×, x, х, *, ·, •, ✕.
+_MULTIPLY = r"[×xхX*·•∗✕]"
+_MULTIPLY_BETWEEN_DIGITS_RE = re.compile(rf"(?<=\d)\s*{_MULTIPLY}\s*(?=\d)")
 _TOKEN_RE = re.compile(
     rf"""
     (?P<whole>
@@ -23,11 +25,12 @@ _TOKEN_RE = re.compile(
        (?P<wlo>{_NUMBER})
        (?:\s*(?:кг\s*)?[-–—]\s*(?P<whi>{_NUMBER})\s*(?:кг)?)?
        \s*(?P<unit>кг|к(?:уб(?:а|ов)?)?|плюх(?:а|и)?|зам(?:ок|ка|ков))?
+       (?:\s*\+\s*(?P<add_rub>руб(?:ль|ля)?))?
       )
-      \s*[×xх]\s*
-      (?:(?:до\s*)?(?P<rlo>\d+)(?:\s*[-–—]\s*(?P<rhi>\d+))?|(?P<failure>отказ\w*))
-      (?P<slash>(?:\s*/\s*(?:до\s*)?\d+(?:\s*[-–—]\s*\d+)?)*)
-      (?:\s*(?:[×xх]\s*(?P<count>\d+)|\(\s*(?P<count_paren>\d+)\s*\)))?
+      \s*{_MULTIPLY}\s*
+      (?:(?P<upto>до\s*)?(?P<rlo>\d+)(?:\s*[-–—]\s*(?P<rhi>\d+))?|(?P<failure>отказ\w*))
+
+      (?:\s*(?:{_MULTIPLY}\s*(?P<count>\d+)|\(\s*(?P<count_paren>\d+)\s*\)))?
     )
     """,
     re.IGNORECASE | re.VERBOSE,
@@ -36,12 +39,6 @@ _NUMBERED_RE = re.compile(r"^\s*(\d{1,2})[.)]\s*(.+)$")
 _DATE_MARKER_RE = re.compile(r"\b\d{1,2}\.\d{2}(?:\.\d{2,4})?\b")
 _TELEGRAM_META_RE = re.compile(
     r"^Telegram\s+message\d+\s*·\s*\d{1,2}\s+[A-Za-z]+\s+\d{4},",
-    re.IGNORECASE,
-)
-_WEIGHT_CHAIN_RE = re.compile(
-    rf"(?<!\d)(?P<weights>{_NUMBER}(?:\s*[-–—]\s*{_NUMBER}){{2,}})"
-    rf"\s*[×xх]\s*(?P<reps>\d+(?:\s*[-–—]\s*\d+)?)"
-    rf"\s*[×xх]\s*(?P<count>\d+)",
     re.IGNORECASE,
 )
 _INLINE_EXERCISE_SLASH_RE = re.compile(
@@ -54,9 +51,7 @@ def _number(value: str) -> float:
     return float(value.replace(",", "."))
 
 
-def _display_number(value: float | None) -> str:
-    if value is None:
-        return "б/в"
+def _display_number(value: float) -> str:
     if value.is_integer():
         return str(int(value))
     return (f"{value:.2f}").rstrip("0").rstrip(".").replace(".", ",")
@@ -65,8 +60,6 @@ def _display_number(value: float | None) -> str:
 def _clean_name(raw: str) -> str:
     name = raw.strip(" \t/–—-:.;")
     name = re.sub(r"(?i)^супер\s*(?:серия|сет)\s*:\s*", "", name)
-    # Инструкция после точки — не часть канонического названия упражнения.
-    name = name.split(".", 1)[0]
     name = re.sub(r"[💪🏻🚗🔐]+", "", name)
     return _SPACE_RE.sub(" ", name).strip(" \t/–—-:.;")
 
@@ -75,171 +68,191 @@ def _range_text(lo: str, hi: str | None) -> str:
     return lo if not hi else f"{lo}–{hi}"
 
 
-def _parse_token(match: re.Match[str]) -> list[dict[str, Any]]:
-    source = _SPACE_RE.sub(" ", match.group("whole")).strip()
-    body = match.group("body")
-    unit = (match.group("unit") or "").casefold()
-    estimated = False
-    notes: list[str] = []
+def normalize_exercise_name(name: str) -> str:
+    """Та же нормализация ключей, что в АТЛАСЕ (coaching.NormalizeExerciseName)."""
+    separators = dict.fromkeys("-–—/\\×x·|", " ")
+    punctuation = dict.fromkeys(".,;:()\"'«»!?*+")
+    name = name.lower().translate(str.maketrans({**separators, **punctuation, "ё": "е", "э": "е"}))
+    return " ".join(name.split())
 
-    weight: float | None
+
+def _parse_token(match: re.Match[str]) -> list[dict[str, Any]] | None:
+    source = _SPACE_RE.sub(" ", match.group("whole")).strip()
+    body = (match.group("body") or "").casefold()
+    unit = (match.group("unit") or "").casefold()
+    weight = None
+    reps = None
+    notes: list[str] = []
     if body:
-        weight = None
-        notes.append("без числового веса")
+        if body == "по рублю":
+            # «Рубль» — блин 1 кг, запись всегда на одну сторону рычага.
+            weight = 1.0
+            notes.append("«рубль» = 1 кг на сторону")
+        else:
+            notes.append(f"вес: {body}")
     elif unit and unit != "кг":
-        weight = None
-        notes.append(f"вес указан не в кг: {source.split('×', 1)[0].strip()}")
-        estimated = True
+        notes.append(f"вес в условных единицах: {source}")
+    elif match.group("whi"):
+        notes.append("диапазон веса " + _range_text(match.group("wlo"), match.group("whi")))
     else:
         weight = _number(match.group("wlo"))
-        if match.group("whi"):
-            estimated = True
-            notes.append(
-                "диапазон веса "
-                + _range_text(match.group("wlo"), match.group("whi"))
-                + "; записана нижняя граница"
-            )
-        if match.group("per"):
-            notes.append("вес указан на сторону/в руку")
-        if match.group("plus"):
-            notes.append("указан дополнительный вес")
+        if not 0 < weight <= 1000:
+            return None
+        if match.group("add_rub"):
+            # «2,5 + руб» = 2,5 кг + блин 1 кг, тоже на сторону.
+            weight += 1.0
+            notes.append("«рубль» = 1 кг на сторону")
+    if match.group("per"):
+        notes.append("вес указан на сторону/в руку")
+    if match.group("plus"):
+        notes.append("указан дополнительный вес")
 
-    reps_values: list[tuple[int | None, str | None]] = []
     if match.group("failure"):
-        reps_values.append((None, "до отказа"))
-        estimated = True
+        notes.append("до отказа")
+    elif match.group("upto"):
+        notes.append(f"до {match.group('rlo')} повторов")
+    elif match.group("rhi"):
+        # Диапазон повторов записывается нижней границей; верхняя остаётся в заметке.
+        reps = int(match.group("rlo"))
+        if not 0 < reps <= 500:
+            return None
+        notes.append(
+            "диапазон повторов " + _range_text(match.group("rlo"), match.group("rhi"))
+            + "; записана нижняя граница"
+        )
     else:
-        rlo = int(match.group("rlo"))
-        rhi = match.group("rhi")
-        rep_note = None
-        if rhi:
-            estimated = True
-            rep_note = f"диапазон повторов {rlo}–{int(rhi)}; записана нижняя граница"
-        reps_values.append((rlo, rep_note))
-        slash = match.group("slash") or ""
-        for raw in re.findall(r"/\s*(?:до\s*)?(\d+)(?:\s*[-–—]\s*(\d+))?", slash):
-            lo, hi = int(raw[0]), raw[1]
-            note = None
-            if hi:
-                estimated = True
-                note = f"диапазон повторов {lo}–{int(hi)}; записана нижняя граница"
-            reps_values.append((lo, note))
+        reps = int(match.group("rlo"))
+        if not 0 < reps <= 500:
+            return None
 
     count = int(match.group("count") or match.group("count_paren") or "1")
-    if len(reps_values) > 1:
-        count = 1  # 15/12/10 — это уже три отдельных подхода.
-    count = min(max(count, 1), 20)
-
-    result: list[dict[str, Any]] = []
-    for reps, rep_note in reps_values:
-        for _ in range(count):
-            set_notes = list(notes)
-            if rep_note:
-                set_notes.append(rep_note)
-            result.append(
-                {
-                    "weight": weight,
-                    "reps": reps,
-                    "note": "; ".join(set_notes),
-                    "notation": source,
-                    "estimated": estimated or bool(rep_note),
-                }
-            )
-    return result
+    if not 1 <= count <= 8:
+        return None
+    return [{
+        "weight": weight, "reps": reps, "note": "; ".join(notes),
+        "notation": source, "estimated": bool(
+            match.group("whi") or match.group("upto")
+            or match.group("failure") or (unit and unit != "кг")
+        ),
+    } for _ in range(count)]
 
 
-def _parse_segment(segment: str) -> tuple[dict[str, Any] | None, str | None]:
-    def expand_chain(match: re.Match[str]) -> str:
-        weights = re.split(r"\s*[-–—]\s*", match.group("weights"))
-        count = int(match.group("count"))
-        if len(weights) != count:
-            return match.group(0)
-        return ", ".join(f"{weight}×{match.group('reps')}" for weight in weights)
+def _parse_segment(segment: str, known_names: set[str] | None) -> tuple[dict[str, Any] | None, str | None]:
+    # Явно названное упражнение и недвусмысленная запись «подходы по повторы».
+    crunches = re.fullmatch(r"пресс:\s*(\d+) по (\d+)\.\s*прямые скручивания без косых\.?", segment, re.I)
+    if crunches:
+        segment = f"Прямые скручивания (пресс) б/в×{crunches[2]}×{crunches[1]}"
 
-    segment = _WEIGHT_CHAIN_RE.sub(expand_chain, segment)
-    matches = list(_TOKEN_RE.finditer(segment))
-    name = _clean_name(segment[: matches[0].start()] if matches else segment)
-    if not name:
-        return None, "строка с подходами без названия упражнения"
-    if not matches:
-        return None, f"не разобраны подходы: {name}"
-    # Даты внутри строки обычно разделяют результаты разных посещений. Такой
-    # накопительный текст нельзя безопасно превращать в один факт.
     if _DATE_MARKER_RE.search(segment):
-        return None, f"несколько дат/версий в строке: {name}"
+        return None, "несколько дат/версий в строке"
+    matches = list(_TOKEN_RE.finditer(segment))
+    if not matches:
+        return None, "не разобраны подходы"
 
+    prefix = segment[:matches[0].start()]
+    name = _clean_name(prefix)
+    if (
+        not name or prefix.endswith("-") or re.match(r"супер|трисет|дропсет", name, re.I)
+        or re.search(r"\d", re.sub(r"\b2мя\b", "", prefix, flags=re.I))
+        or (known_names is not None and normalize_exercise_name(name) not in known_names)
+    ):
+        return None, "неоднозначное название или начало строки"
+
+    previous = matches[0].end()
+    for match in matches[1:]:
+        if not re.fullmatch(r"[\s,;.]+", segment[previous:match.start()]):
+            return None, "неоднозначная запись подходов"
+        previous = match.end()
+    if not re.fullmatch(r"[\s,;.]*", segment[previous:]):
+        return None, "неоднозначная запись подходов"
     sets: list[dict[str, Any]] = []
+    warning = None
     for match in matches:
-        sets.extend(_parse_token(match))
+        # shortcut: пары вроде 4×15 оставляем в тексте до подтверждения формата.
+        if (
+            not any(match.group(k) for k in (
+                "body", "unit", "per", "plus", "whi", "count", "count_paren", "add_rub",
+            ))
+            and _number(match.group("wlo")) <= 12
+        ):
+            warning = "вес или число подходов"
+            continue
+        parsed = _parse_token(match)
+        if not parsed:
+            return None, "числа вне допустимого диапазона"
+        sets.extend(parsed)
     if len(sets) > 8:
-        return None, f"слишком много вариантов в одной строке: {name}"
+        return None, "слишком много вариантов в одной строке"
     if not sets:
-        return None, f"не разобраны подходы: {name}"
-    return {"name": name, "sets": sets}, None
+        return None, warning
+    return {"name": name, "sets": sets}, warning
 
 
-def _segments(text: str) -> tuple[list[str], list[str]]:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    normalized = normalized.replace("✕", "×")
-    normalized = re.sub(r"(?i)по\s+по\s*", "по ", normalized)
-    lines = [_SPACE_RE.sub(" ", line).strip() for line in normalized.splitlines()]
-
-    segments: list[str] = []
-    warnings: list[str] = []
+def _segments(lines: list[str]) -> tuple[list[tuple[str, int]], set[int]]:
+    segments: list[tuple[str, int]] = []
+    text_only: set[int] = set()
     current_superset = False
-    for line in lines:
-        if not line:
-            continue
-        if _TELEGRAM_META_RE.match(line):
-            continue
-        if line.casefold().startswith("тренировк"):
+    for index, original in enumerate(lines):
+        line = _MULTIPLY_BETWEEN_DIGITS_RE.sub("×", original).replace("✕", "×")
+        line = _SPACE_RE.sub(" ", line).strip()
+        if not line or _TELEGRAM_META_RE.match(line) or line.casefold().startswith("тренировк"):
             continue
         numbered = _NUMBERED_RE.match(line)
         if numbered:
             content = numbered.group(2).strip()
             parts = [part for part in _INLINE_EXERCISE_SLASH_RE.split(content) if part.strip()]
-            segments.extend(parts)
-            current_superset = "супер" in content.casefold()
+            segments.extend((part, index) for part in parts)
+            current_superset = bool(re.match(r"супер\s*(?:сет|серия)\s*:", content, re.I))
+            if "супер" in content.casefold():
+                text_only.add(index)
             continue
 
-        has_token = bool(_TOKEN_RE.search(line))
-        starts_as_component = line.startswith("/") or (
-            current_superset and has_token and bool(re.match(r"^[A-Za-zА-Яа-яЁё/]", line))
-        )
-        if starts_as_component:
-            segments.append(line.lstrip("/ "))
+        if line.startswith("/") or (current_superset and _TOKEN_RE.search(line)
+                                    and re.match(r"^[A-Za-zА-Яа-яЁё]", line)):
+            segments.append((line.lstrip("/ "), index))
             continue
 
-        # Ненумерованные строки с одними числами в старых сообщениях часто
-        # являются отдельными результатами прошлых дат. Не приклеиваем их к
-        # предыдущему упражнению и не выдаём за текущие подходы.
-        if has_token or re.search(r"\d", line):
-            warnings.append("пропущена неоднозначная строка: " + line[:90])
-    return segments, warnings
+        # В исходнике остаются только строки с числами: зал, заголовок и
+        # пояснения без цифр не являются неразобранными подходами.
+        if re.search(r"\d", line):
+            text_only.add(index)
+    return segments, text_only
 
 
-def parse_workout(text: str) -> dict[str, Any]:
-    """Возвращает упражнения, диагностические счётчики и предупреждения."""
-    segments, warnings = _segments(text)
+_OLGA_PREFIX = re.compile(r"^\s*ольга(?=$|[^\w])\s*[:,.—–-]?\s*", re.IGNORECASE)
+
+
+def split_athlete_marker(text: str) -> tuple[bool, str]:
+    marker = _OLGA_PREFIX.match(text)
+    return (True, text[marker.end():]) if marker else (False, text)
+
+
+def parse_workout(text: str, known_names: set[str] | None = None) -> dict[str, Any]:
+    """Разбирает однозначные подходы, остальное оставляет в исходных строках."""
+    lines = text.splitlines()
+    segments, text_only = _segments(lines)
+    warnings: list[str] = []
     exercises: list[dict[str, Any]] = []
-    for segment in segments:
-        exercise, warning = _parse_segment(segment)
+    for segment, index in segments:
+        exercise, warning = _parse_segment(segment, known_names)
         if warning:
             warnings.append(warning)
-        if exercise:
+        # АТЛАС принимает до 30 упражнений. Длинный исходник сохраняется целиком.
+        if exercise and len(exercises) < 30:
             exercises.append(exercise)
-
-    exact = sum(
-        1 for exercise in exercises for item in exercise["sets"] if not item["estimated"]
-    )
-    estimated = sum(
-        1 for exercise in exercises for item in exercise["sets"] if item["estimated"]
-    )
+            if any(s["estimated"] for s in exercise["sets"]):
+                text_only.add(index)
+        elif exercise:
+            text_only.add(index)
+        if warning:
+            text_only.add(index)
+    estimated = sum(s["estimated"] for e in exercises for s in e["sets"])
     return {
         "exercises": exercises,
-        "exact_sets": exact,
+        "exact_sets": sum(len(e["sets"]) for e in exercises) - estimated,
         "estimated_sets": estimated,
-        "warnings": warnings[:8],
+        "warnings": warnings,
+        "text_only": [lines[i] for i in sorted(text_only)],
     }
 
 
@@ -247,8 +260,12 @@ def compact_set_summary(sets: list[dict[str, Any]]) -> str:
     """Короткая запись для Telegram-превью с объединением повторов."""
     chunks: list[str] = []
     for item in sets:
-        reps = "отказ" if item["reps"] is None else str(item["reps"])
-        token = f"{_display_number(item['weight'])}×{reps}"
+        reps = "?" if item["reps"] is None else str(item["reps"])
+        if item["weight"] is None:
+            weight = "?" if item["estimated"] else "б/в"
+        else:
+            weight = _display_number(item["weight"])
+        token = f"{weight}×{reps}"
         if item["estimated"]:
             token = "≈" + token
         if chunks and chunks[-1].split(" ×", 1)[0] == token:

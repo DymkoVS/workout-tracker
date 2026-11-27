@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Telegram-бот fact-first записи и Apple Health → АТЛАС сверки.
 
-Поток: переслать текст Александры → проверить дату/зал/название → один тап
+Поток: переслать текст Александры → выбрать спортсмена → проверить дату и зал →
 «Записать». Бот сохраняет выполненную сессию и исходный текст; упражнения и
 подходы не выдумывает. Дата нативного forward берётся из исходного сообщения,
 для обычного текста — московская дата сообщения боту.
@@ -14,7 +14,7 @@
 АТЛАС только силовые тренировки и один раз напоминает о несопоставленных.
 
 На сервере: /opt/workout-bot/fact_bot.py
-Деплой:    /Users/vladimir/Developer/workout-tracker/bot/deploy.sh
+Деплой:    bash bot/deploy.sh из каталога рабочей ветки
 """
 
 import asyncio
@@ -24,15 +24,18 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from telegram import (
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -50,10 +53,12 @@ from telegram.ext import (
 
 try:  # На VPS модули рядом со скриптом; в unittest репозиторий — namespace package.
     import packages
-    from workout_parser import compact_set_summary, parse_workout
+    from exercise_catalog import load_known_exercises
+    from workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 except ModuleNotFoundError:  # pragma: no cover - зависит только от способа запуска
     from bot import packages
-    from bot.workout_parser import compact_set_summary, parse_workout
+    from bot.exercise_catalog import load_known_exercises
+    from bot.workout_parser import compact_set_summary, parse_workout, split_athlete_marker
 
 _DIR = Path(__file__).parent
 load_dotenv(_DIR / ".env")
@@ -74,8 +79,13 @@ for _noisy in ("httpx", "httpcore"):
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ALLOWED_USER_ID = int(os.environ["ALLOWED_TELEGRAM_USER_ID"])
+# This login stays the owner for HealthKit and the anchor for the trainer's roster.
 CLIENT_LOGIN = os.getenv("ATLAS_CLIENT_LOGIN", "Vladimir")
+OLGA_CLIENT_ID = int(os.getenv("ATLAS_OLGA_CLIENT_ID") or "0")
+if OLGA_CLIENT_ID < 0:
+    raise ValueError("ATLAS_OLGA_CLIENT_ID must be a positive Atlas client ID")
 API_BASE_URL = os.getenv("ATLAS_API_BASE_URL", "http://localhost:8090").rstrip("/")
+ATLAS_DB = Path(os.getenv("ATLAS_DB", "/opt/atlas/data/coach.db"))
 APP_URL = os.getenv("ATLAS_APP_URL", "https://atlas.dymko.ru").rstrip("/")
 # Совместимость со старым .env: при деплое ключ переименовывается без смены значения.
 IMPORT_API_TOKEN = os.getenv("ATLAS_IMPORT_TOKEN") or os.environ["IMPORT_API_TOKEN"]
@@ -88,14 +98,20 @@ HEALTH_REMINDER_DELAY_MIN = max(0, int(os.getenv("HEALTH_REMINDER_DELAY_MIN", "1
 HEALTH_RECONCILE_STATE = Path(
     os.getenv("HEALTH_RECONCILE_STATE", str(_DIR / "health_reconcile_state.json"))
 )
+# Пользовательский текст обновления и отметка об уже отправленном.
+RELEASE_NOTE_FILE = _DIR / "RELEASE_NOTE"
+RELEASE_STATE = Path(os.getenv("WORKOUT_BOT_RELEASE_STATE", str(_DIR / "release_state.json")))
 STRENGTH_TYPES = ("traditionalStrengthTraining", "functionalStrengthTraining")
 
-# pending[telegram_user_id] = минимальный факт, ожидающий подтверждения.
-pending: dict[int, dict] = {}
+# Ключ черновика — (пользователь, исходное сообщение Telegram).
+pending: dict[tuple[int, int], dict] = {}
 
 
 def _auth(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id == ALLOWED_USER_ID)
+    return bool(
+        update.effective_user and update.effective_user.id == ALLOWED_USER_ID
+        and update.effective_chat and update.effective_chat.type == "private"
+    )
 
 
 def _api(method: str, path: str, payload: dict | None = None) -> dict:
@@ -121,9 +137,15 @@ def _api_gyms() -> list[str]:
     return _api("GET", "/api/import/gyms").get("gyms", [])
 
 
-def _api_import_fact(fact: dict, include_details: bool = True) -> dict:
+def _known_exercises() -> set[str]:
+    return load_known_exercises(ATLAS_DB)
+
+
+def _api_import_fact(
+    fact: dict, include_details: bool = True, *, target_session_id: int = 0, supplement: bool = False,
+) -> dict:
     exercises = []
-    if include_details:
+    if include_details and not supplement:
         for exercise in fact.get("parsed", {}).get("exercises", []):
             exercises.append(
                 {
@@ -143,12 +165,16 @@ def _api_import_fact(fact: dict, include_details: bool = True) -> dict:
         "/api/import/fact",
         {
             "client_login": CLIENT_LOGIN,
+            **({"client_id": fact["client_id"]} if fact.get("client_id") else {}),
+            **({"target_session_id": target_session_id, "supplement": supplement}
+               if target_session_id else {}),
             "date": fact["date"],
             "label": fact["title"],
             "gym": fact.get("gym") or "",
             "source_id": fact["source_id"],
             "source_system": fact.get("source_system", "telegram-bot"),
             "source_text": fact["source_text"],
+            "explicit_actions": True,
             "author_name": AUTHOR_NAME,
             "exercises": exercises,
         },
@@ -216,6 +242,49 @@ def _save_reconcile_state(state: dict) -> None:
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
     os.chmod(tmp, 0o600)
     tmp.replace(HEALTH_RECONCILE_STATE)
+
+
+def _release_note() -> str:
+    try:
+        return RELEASE_NOTE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _release_digest(note: str) -> str:
+    return hashlib.sha256(note.encode()).hexdigest()[:16]
+
+
+def _pending_release_note() -> str | None:
+    """Возвращает текст обновления, если он ещё не отправлялся."""
+    note = _release_note()
+    if not note:
+        return None
+    try:
+        state = json.loads(RELEASE_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        state = {}
+    if isinstance(state, dict) and state.get("note_sha") == _release_digest(note):
+        return None
+    return note
+
+
+def _mark_release_sent() -> None:
+    note = _release_note()
+    if not note:
+        return
+    RELEASE_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RELEASE_STATE.with_suffix(RELEASE_STATE.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(
+            {"note_sha": _release_digest(note), "sent_at": datetime.now(timezone.utc).isoformat()},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(tmp, 0o600)
+    tmp.replace(RELEASE_STATE)
 
 
 def _workout_ended_at(workout: dict) -> datetime | None:
@@ -312,18 +381,22 @@ async def _health_reconcile_loop(application: Application) -> None:
 
 
 async def _post_init(application: Application) -> None:
-    try:  # показать постоянное меню без /start
-        if getattr(application, "bot", None) is None:
-            raise LookupError("no bot")
-        await application.bot.send_message(
-            chat_id=ALLOWED_USER_ID,
-            text="Обновил бота: внизу кнопки «📦 Пакет» и «💳 Оплатил».",
-            reply_markup=MENU_KB,
-        )
-    except LookupError:
-        pass
-    except Exception:
-        log.exception("menu push failed")
+    note = _pending_release_note()
+    if note:
+        try:
+            if getattr(application, "bot", None) is None:
+                raise LookupError("no bot")
+            await application.bot.send_message(
+                chat_id=ALLOWED_USER_ID,
+                text=f"🔄 <b>Бот обновлён.</b>\n\n{html.escape(note)}",
+                parse_mode="HTML",
+                reply_markup=MENU_KB,
+            )
+            _mark_release_sent()
+        except LookupError:
+            pass
+        except Exception:
+            log.exception("release note push failed")
     # post_init вызывается до Application.start(), поэтому PTB create_task здесь
     # предупреждает, что не сможет дождаться задачи. Храним asyncio-задачу сами
     # и явно завершаем её в post_shutdown.
@@ -391,6 +464,14 @@ def _classify_title(text: str) -> str:
     return base + (" · " + " · ".join(qualifiers) if qualifiers else "")
 
 
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return few
+    return many
+
+
 def _fmt_date(iso: str) -> str:
     try:
         d = datetime.strptime(iso, "%Y-%m-%d")
@@ -400,55 +481,50 @@ def _fmt_date(iso: str) -> str:
         return str(iso)
 
 
+def _athlete_name(fact: dict) -> str:
+    return "Ольга" if fact.get("client_id") else "Владимир"
+
+
 def _preview(fact: dict) -> str:
     parsed = fact.get("parsed") or {}
     exercises = parsed.get("exercises") or []
+    source_block = []
     if exercises:
-        set_count = sum(len(exercise.get("sets", [])) for exercise in exercises)
-        details = [
-            f"🧩 <b>Парсер:</b> {len(exercises)} упражнений, {set_count} подходов",
-        ]
+        set_count = sum(len(exercise["sets"]) for exercise in exercises)
+        source_block.append(f"🧩 <b>Парсер:</b> {len(exercises)} упражнений, {set_count} подходов")
+        for index, exercise in enumerate(exercises[:8], 1):
+            summary = compact_set_summary(exercise.get("sets", []))[:100]
+            source_block.append(
+                f"{index}. <b>{html.escape(exercise['name'][:160])}</b> — {html.escape(summary)}"
+            )
+        if len(exercises) > 8:
+            source_block.append(f"Ещё упражнений: {len(exercises) - 8}.")
         if parsed.get("estimated_sets"):
-            details.append(
-                f"≈ {parsed['estimated_sets']} подходов содержат диапазон; "
-                "для цифр взята нижняя граница"
+            source_block.append(
+                "≈ Часть подходов записана по правилу: диапазоны — нижней границей, "
+                "«до отказа» и нестандартные единицы — без точного числа; подробности в заметках."
             )
-        details.append("")
-        for index, exercise in enumerate(exercises[:12], 1):
-            summary = compact_set_summary(exercise.get("sets", []))
-            details.append(
-                f"{index}. <b>{html.escape(exercise['name'])}</b> — {html.escape(summary)}"
-            )
-        warnings = parsed.get("warnings") or []
-        if warnings:
-            details.extend(
-                [
-                    "",
-                    f"⚠️ Не уверен в {len(warnings)} фрагм.: они не попадут в подходы, "
-                    "но останутся в исходном тексте.",
-                ]
-            )
-        details.extend(
-            [
-                "",
-                "Исходное сообщение тоже сохраню. Если разбор выглядит верно — "
-                "записывай с упражнениями; иначе сохрани только факт.",
-            ]
-        )
-        source_block = details
     else:
-        source = fact["source_text"]
-        if len(source) > 1200:
-            source = source[:1200].rstrip() + "…"
-        source_block = [
-            "Парсер не нашёл достаточно уверенных подходов. Сохраню факт и исходный текст.",
+        source_block.append("Уверенных подходов нет. Можно сохранить тренировку с исходным текстом.")
+
+    text_only = parsed.get("text_only", [])
+    if text_only:
+        source_block.extend((
             "",
-            f"<pre>{html.escape(source)}</pre>",
-        ]
+            f"⚠️ <b>Не разобрано: {len(text_only)} "
+            f"{_plural(len(text_only), 'строка', 'строки', 'строк')}</b> — "
+            "в подходы не попадут, останутся в исходном тексте:",
+        ))
+        for line in text_only[:6]:
+            source_block.append(f"<pre>{html.escape(line[:160] + ('…' if len(line) > 160 else ''))}</pre>")
+        if len(text_only) > 6:
+            source_block.append(f"…и ещё {len(text_only) - 6}.")
+    source_block.extend(("", "Полный исходный текст сохранится в АТЛАСЕ."))
     return "\n".join(
         [
             f"📌 <b>{html.escape(fact['title'])}</b>",
-            f"📅 {_fmt_date(fact['date'])}",
+            f"👤 <b>{_athlete_name(fact)}</b>",
+            f"📅 <b>{_fmt_date(fact['date'])}</b>",
             f"🏋 {html.escape(fact.get('gym') or 'зал не указан')}",
             "",
             *source_block,
@@ -456,37 +532,134 @@ def _preview(fact: dict) -> str:
     )
 
 
-def _confirm_kb(fact: dict) -> InlineKeyboardMarkup:
-    if fact.get("parsed", {}).get("exercises"):
-        return InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("✅ С упражнениями", callback_data="confirm:parsed")],
-                [
-                    InlineKeyboardButton("📌 Только факт", callback_data="confirm:fact"),
-                    InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
-                ],
-            ]
+def _draft_view(fact: dict) -> dict:
+    # Each rendered keyboard is usable only until the next action on this draft.
+    revision = secrets.token_urlsafe(8)
+    fact["revision"] = revision
+
+    def button(label: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(label, callback_data=f"w:{revision}:{action}")
+
+    if "client_id" not in fact:
+        text = "Чья это тренировка?"
+        rows = [[button("Владимир", "athlete:vladimir")]]
+        if OLGA_CLIENT_ID:
+            label = "Ольга · по пометке" if fact["marked_olga"] else "Ольга"
+            rows[0].append(button(label, "athlete:olga"))
+        elif fact["marked_olga"]:
+            text += "\nПрофиль Ольги не подключён."
+        # Короткий контекст отличает два открытых одновременно сообщения.
+        text += f"\n\n{html.escape(fact['title'])} · {_fmt_date(fact['date'])}"
+        rows.append([button("Отмена", "cancel")])
+        return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
+
+    if fact.get("partial_confirm"):
+        text_only = fact["parsed"].get("text_only") or []
+        lines = [
+            f"<pre>{html.escape(line[:160] + ('…' if len(line) > 160 else ''))}</pre>"
+            for line in text_only[:8]
+        ]
+        if len(text_only) > 8:
+            lines.append(f"…и ещё {len(text_only) - 8}.")
+        text = "\n".join([
+            f"⚠️ <b>Разобрано не всё: {len(text_only)} "
+            f"{_plural(len(text_only), 'строка', 'строки', 'строк')}</b>",
+            "Эти строки не станут подходами, но сохранятся в исходном тексте дословно:",
+            *lines,
+            "",
+            "Сохранить тренировку с частичным разбором?",
+        ])
+        rows = [
+            [button("✅ Да, сохранить частично", "confirm-partial")],
+            [button("↩️ Вернуться к разбору", "back")],
+            [button("❌ Отмена", "cancel")],
+        ]
+        return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
+
+    text = _preview(fact)
+    rows = []
+    choices = fact.get("choices")
+    selected = fact.get("supplement_target")
+    if selected:
+        label = html.escape(selected["label"][:80] or "Тренировка")
+        text = (
+            f"Подтверди добавление исходного текста.\n\n"
+            f"👤 <b>{_athlete_name(fact)}</b>\n"
+            f"📅 <b>{_fmt_date(fact['date'])}</b>\n"
+            f"🎯 <b>Сессия №{selected['id']} · {label}</b>\n\n"
+            "Текст станет отдельным комментарием. Подходы сохранятся."
         )
-    return InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton("✅ Записать факт", callback_data="confirm:fact"),
-            InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
-        ]]
-    )
+        rows.append([button("✅ Подтвердить добавление текста", "confirm-supplement")])
+        rows.append([button("Выбрать сессию заново", "change-target")])
+    elif choices:
+        supplement = fact["choice_state"] == "duplicate_date"
+        text += (
+            "\n\nНа эту дату уже есть выполненная тренировка. Выбери, куда добавить "
+            "исходный текст. Затем проверь спортсмена, дату и сессию."
+            if supplement else "\n\nНа эту дату есть план. Подтверди, какой план отметить выполненным."
+        )
+        for session in choices:
+            label = session["label"][:42] or "Тренировка"
+            action = "Выбрать" if supplement else "Завершить"
+            rows.append([button(f"{action} №{session['id']} · {label}", f"target:{session['id']}")])
+    elif fact.get("gyms") is not None:
+        text += "\n\n🏋 <b>В каком зале была тренировка?</b>"
+        rows.extend([button(gym, f"gym:{index}")] for index, gym in enumerate(fact["gyms"]))
+        rows.append([button("— без зала", "gym:none")])
+    else:
+        if fact["parsed"].get("exercises"):
+            unparsed = len(fact["parsed"].get("text_only") or [])
+            label = (
+                f"⚠️ Сохранить частично · не разобрано {unparsed}"
+                if unparsed else "✅ Сохранить с разобранными подходами"
+            )
+            rows.append([button(label, "confirm:parsed")])
+        rows.append([button("📌 Сохранить только факт и текст", "confirm:fact")])
+    settings = [button("📅 Изменить дату", "date")]
+    if "gyms" not in fact:
+        settings.append(button("Изменить зал", "choose-gym"))
+    if OLGA_CLIENT_ID:
+        settings.insert(0, button("Сменить спортсмена", "athlete"))
+    rows.extend((settings, [button("❌ Отмена", "cancel")]))
+    return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
+
+
+def _clear_choices(fact: dict) -> None:
+    fact.pop("choices", None)
+    fact.pop("choice_state", None)
+    fact.pop("supplement_target", None)
+    fact.pop("partial_confirm", None)
+
+
+DATE_PROMPT = "Ответь на это сообщение датой в формате ДД.ММ.ГГГГ."
+DATE_RETRY = "Укажи прошедшую или сегодняшнюю дату в формате ДД.ММ.ГГГГ."
+
+
+async def _choose_gym(fact: dict) -> None:
+    try:
+        fact["gyms"] = await asyncio.to_thread(_api_gyms)
+    except Exception:
+        log.exception("gym list error")
+        fact["gyms"] = ["TopGym", "FitGround"]
+
+
+async def _ask_date(message: Message, fact: dict, text: str) -> None:
+    prompt = await message.reply_text(text, reply_markup=ForceReply())
+    fact["date_prompt"] = prompt.message_id
 
 
 async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     await update.message.reply_text(
-        "Перешли сюда сообщение Александры с тренировкой. Я возьму дату исходного "
-        "сообщения, разберу упражнения и покажу превью. Ты выберешь: сохранить "
-        "разбор или только факт с исходным текстом.\n\n"
-        "Для обычного скопированного текста используется сегодняшняя московская дата.\n"
+        "Перешли сообщение Александры и выбери спортсмена. Затем проверь дату, "
+        "зал и разбор перед сохранением. Пометка «Ольга» подскажет выбор. "
+        "Дата скопированного текста — сегодня по Москве.\n\n"
         "/cancel — отменить текущую запись\n"
-        "/package — оплаченные тренировки с тренером\n"
-        "/paid СУММА [КОЛ-ВО] — завести новый пакет оплаты\n\n"
-        "Команды помнить не нужно: внизу кнопки «Пакет» и «Оплатил».",
+        "/package — оплаченные тренировки Владимира\n"
+        "/package olga — оплаченные тренировки Ольги\n"
+        "/paid СУММА [КОЛ-ВО] — завести пакет Владимира\n"
+        f"{packages.OLGA_PAID_USAGE} — занести фактическую оплату Ольги.",
         reply_markup=MENU_KB,
     )
 
@@ -494,30 +667,42 @@ async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    pending.pop(update.effective_user.id, None)
-    await update.message.reply_text("Отменено.")
+    uid = update.effective_user.id
+    key = next((key for key in reversed(pending) if key[0] == uid), None)
+    if key is not None and not pending[key].get("saving"):
+        del pending[key]
+        await update.message.reply_text("Последний черновик отменён.")
+    else:
+        await update.message.reply_text("Нет черновика, который можно отменить.")
 
 
-def _pk_kb(session_id, date: str) -> list[InlineKeyboardButton]:
+def _pk_kb(session_id, date: str, athlete: str) -> list[InlineKeyboardButton]:
     return [
-        InlineKeyboardButton("👤 С тренером", callback_data=f"pk:coach:{session_id}:{date}"),
-        InlineKeyboardButton("🏃 Самостоятельно", callback_data=f"pk:self:{session_id}:{date}"),
+        InlineKeyboardButton("👤 С тренером", callback_data=f"pk:coach:{athlete}:{session_id}:{date}"),
+        InlineKeyboardButton("🏃 Самостоятельно", callback_data=f"pk:self:{athlete}:{session_id}:{date}"),
     ]
 
 
-def _package_reply(result: dict, conn) -> str:
+def _package_reply(result: dict, conn, athlete: str) -> str:
     state = result["state"]
+    if state == "owner_conflict":
+        return "⚠️ В списании указан другой спортсмен. Счётчики сохранены."
     if state == "no_package":
+        guidance = (packages.OLGA_PAID_USAGE if athlete == packages.OLGA
+                    else "/paid СУММА [КОЛ-ВО]")
         return (
-            "⚠️ Открытого пакета оплат нет — тренировка в счётчик не попала.\n"
-            "Завести пакет: /paid СУММА [КОЛ-ВО]"
+            "⚠️ На дату тренировки нет подходящего открытого пакета. Списания нет.\n"
+            f"Завести пакет по фактической оплате: {guidance}"
         )
     n, total = result["used"], result["total"]
     if state == "already":
         return f"ℹ️ Уже учтена в пакете: {n} из {total}."
-    text = f"📦 Тренировка с тренером: <b>{n} из {total}</b>, осталось {total - n}."
+    owner = "Ольга" if athlete == packages.OLGA else "Владимир"
+    text = f"📦 {owner} · тренировка с тренером: <b>{n} из {total}</b>, осталось {total - n}."
     if result["closed"]:
-        text += f"\n\n🏁 Это была последняя тренировка пакета.\n\n{packages.payment_text(conn)}"
+        text += "\n\n🏁 Это была последняя тренировка пакета."
+        if athlete == packages.VLADIMIR:
+            text += f"\n\n{packages.payment_text(conn)}"
     elif n == total - 1:
         text += "\n⚠️ Следующая — последняя в пакете."
     return text
@@ -525,31 +710,51 @@ def _package_reply(result: dict, conn) -> str:
 
 BTN_PACKAGE = "📦 Пакет"
 BTN_PAID = "💳 Оплатил"
+BTN_OLGA_PACKAGE = "📦 Пакет Ольги"
 MENU_KB = ReplyKeyboardMarkup(
-    [[BTN_PACKAGE, BTN_PAID]], resize_keyboard=True, is_persistent=True
+    [[BTN_PACKAGE, BTN_PAID]] + ([[BTN_OLGA_PACKAGE]] if OLGA_CLIENT_ID else []),
+    resize_keyboard=True, is_persistent=True,
 )
 awaiting_amount: set[int] = set()
 
 
-def _create_package(amount: int, total: int = 10) -> str:
+def _create_package(
+    amount: int, total: int, *, athlete: str = packages.VLADIMIR, paid_at: str | None = None,
+) -> str:
+    if paid_at is None:
+        if athlete != packages.VLADIMIR:
+            raise ValueError("Дата оплаты Ольги обязательна")
+        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
     conn = packages.connect()
     try:
-        paid_at = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
-        packages.add_package(conn, amount, total, paid_at)
-        return "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date)
+        packages.add_package(conn, amount, total, paid_at, athlete=athlete)
+        return "✅ Пакет заведён.\n\n" + packages.status_text(conn, _fmt_date, athlete)
     finally:
         conn.close()
 
 
-async def cmd_package(update: Update, _: ContextTypes.DEFAULT_TYPE):
-    if not _auth(update):
+async def _show_package(message: Message, athlete: str) -> None:
+    if athlete == packages.OLGA:
+        awaiting_amount.discard(ALLOWED_USER_ID)
+    if athlete == packages.OLGA and not OLGA_CLIENT_ID:
+        await message.reply_text("Профиль Ольги не подключён.")
         return
     conn = packages.connect()
     try:
-        text = packages.status_text(conn, _fmt_date)
+        text = packages.status_text(conn, _fmt_date, athlete)
     finally:
         conn.close()
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=MENU_KB)
+    await message.reply_text(text, parse_mode="HTML", reply_markup=MENU_KB)
+
+
+async def cmd_package(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _auth(update):
+        return
+    args = getattr(context, "args", None) or []
+    if args not in ([], [packages.OLGA]):
+        await update.message.reply_text("Формат: /package или /package olga")
+        return
+    await _show_package(update.message, args[0] if args else packages.VLADIMIR)
 
 
 async def _ask_paid(send) -> None:
@@ -569,10 +774,10 @@ async def _ask_paid(send) -> None:
         )],
         [
             InlineKeyboardButton("✏️ Другая сумма", callback_data="pay:other"),
-            InlineKeyboardButton("❌ Отмена", callback_data="cancel"),
+            InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel"),
         ],
     ]
-    await send("💳 Завести новый пакет оплаты?", reply_markup=InlineKeyboardMarkup(rows))
+    await send("💳 Завести новый пакет Владимира?", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -581,6 +786,27 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if not args:
         await _ask_paid(update.message.reply_text)
+        return
+    if args[0].casefold() == packages.OLGA:
+        awaiting_amount.discard(update.effective_user.id)
+        if not OLGA_CLIENT_ID:
+            await update.message.reply_text("Профиль Ольги не подключён.")
+            return
+        try:
+            _, paid_at, amount, total = args
+            paid = datetime.strptime(paid_at, "%Y-%m-%d").date()
+            if paid.isoformat() != paid_at or paid > datetime.now(MOSCOW).date():
+                raise ValueError
+            amount, total = int(amount), int(total)
+            if amount <= 0 or total <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(f"Формат: {packages.OLGA_PAID_USAGE}")
+            return
+        await update.message.reply_text(
+            _create_package(amount, total, athlete=packages.OLGA, paid_at=paid_at),
+            parse_mode="HTML", reply_markup=MENU_KB,
+        )
         return
     try:
         amount = int(args[0].replace(" ", ""))
@@ -598,10 +824,11 @@ async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_menu(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    if update.message.text == BTN_PACKAGE:
-        await cmd_package(update, _)
-    else:
+    if update.message.text == BTN_PAID:
         await _ask_paid(update.message.reply_text)
+    else:
+        athlete = packages.OLGA if update.message.text == BTN_OLGA_PACKAGE else packages.VLADIMIR
+        await _show_package(update.message, athlete)
 
 
 async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
@@ -610,66 +837,110 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
         return
 
     uid = update.effective_user.id
-    text = (update.message.text or "").strip()
-    if uid in awaiting_amount:
-        awaiting_amount.discard(uid)
-        if re.fullmatch(r"\d[\d\s]{2,8}", text) and int(text.replace(" ", "")) > 0:
-            await update.message.reply_text(
-                _create_package(int(text.replace(" ", ""))), parse_mode="HTML", reply_markup=MENU_KB
-            )
-            return
-    fact = {
-        "date": _message_date(update.message),
-        "title": _classify_title(text),
-        "gym": _detect_gym(text),
-        "source_text": text,
-        "parsed": parse_workout(text),
-    }
-    fact["source_id"] = _source_id(fact["date"], text)
-    pending[uid] = fact
-
-    if not fact["gym"]:
+    message = update.message
+    text = message.text or ""
+    reply = getattr(message, "reply_to_message", None)
+    fact = next((fact for (owner, _), fact in pending.items()
+                 if owner == uid and reply and reply.message_id == fact.get("date_prompt")), None)
+    if fact:
         try:
-            gyms = await asyncio.to_thread(_api_gyms)
-        except Exception:
-            log.exception("gym list error")
-            gyms = ["TopGym", "FitGround"]
-        rows = [[InlineKeyboardButton(g, callback_data="gym:" + g)] for g in gyms]
-        rows.append([InlineKeyboardButton("— без зала", callback_data="gym:")])
-        await update.message.reply_text(
-            _preview(fact) + "\n\n🏋 <b>В каком зале была тренировка?</b>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
+            corrected = datetime.strptime(text.strip(), "%d.%m.%Y").date()
+            if corrected > datetime.now(MOSCOW).date():
+                raise ValueError
+        except ValueError:
+            await _ask_date(message, fact, DATE_RETRY)
+            return
+        fact.pop("date_prompt")
+        fact["date"] = corrected.isoformat()
+        fact["source_id"] = _source_id(fact["date"], fact["source_text"])
+        _clear_choices(fact)
+        await message.reply_text(**_draft_view(fact))
+        return
+    if (re.fullmatch(r"\s*\d{1,2}\.\d{1,2}\.\d{4}\s*", text)
+            or getattr(reply, "text", None) in (DATE_PROMPT, DATE_RETRY)):
+        await message.reply_text("Чтобы изменить дату, ответь на приглашение из текущего превью.")
         return
 
-    await update.message.reply_text(
-        _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
-    )
+    if uid in awaiting_amount:
+        awaiting_amount.discard(uid)
+        value = text.strip()
+        if re.fullmatch(r"\d[\d ]{2,8}", value) and int(value.replace(" ", "")) > 0:
+            await message.reply_text(
+                _create_package(int(value.replace(" ", "")), 10), parse_mode="HTML", reply_markup=MENU_KB
+            )
+            return
+    if not text.strip():
+        return
+    marked_olga, workout_text = split_athlete_marker(text)
+    if not workout_text.strip():
+        await message.reply_text("После пометки «Ольга» добавь текст тренировки.")
+        return
+    fact = {
+        "marked_olga": marked_olga,
+        "date": _message_date(message),
+        "title": _classify_title(workout_text),
+        "gym": _detect_gym(workout_text),
+        "source_text": text,
+        "workout_text": workout_text,
+    }
+    fact["source_id"] = _source_id(fact["date"], text)
+    pending[uid, message.message_id] = fact
+    await message.reply_text(**_draft_view(fact), quote=True)
+
+
+def _package_owner_matches(session_id: int, date: str, athlete: str) -> bool:
+    client_id = OLGA_CLIENT_ID if athlete == packages.OLGA else 0
+    if athlete == packages.OLGA and not client_id:
+        return False
+    uri = ATLAS_DB.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        return db.execute(
+            """SELECT 1 FROM planned_sessions s JOIN clients c ON c.id=s.client_id
+               JOIN clients owner ON owner.login=? AND owner.archived=0
+               WHERE s.id=? AND s.date=? AND s.status='done' AND c.archived=0
+               AND c.trainer_id=owner.trainer_id
+               AND ((?=0 AND c.id=owner.id) OR (?<>0 AND c.id=? AND c.id<>owner.id))""",
+            (CLIENT_LOGIN, session_id, date, client_id, client_id, client_id),
+        ).fetchone() is not None
 
 
 async def _handle_package_callback(q, action: str) -> None:
-    try:
-        _, kind, session_id, date = action.split(":", 3)
-    except ValueError:
+    fields = action.split(":")
+    if len(fields) == 4:
+        _, kind, session_id, date = fields
+        athlete = packages.VLADIMIR  # Historical buttons were issued for Vladimir only.
+    elif len(fields) == 5:
+        _, kind, athlete, session_id, date = fields
+    else:
         return
-    conn = packages.connect()
+    if (kind not in ("coach", "self") or athlete not in packages.ATHLETES
+            or not session_id.isascii() or not session_id.isdecimal()
+            or not 0 < int(session_id) < 2**63 or session_id != str(int(session_id))):
+        return
     try:
+        owns_session = await asyncio.to_thread(_package_owner_matches, int(session_id), date, athlete)
+    except sqlite3.Error:
+        log.exception("Atlas package owner check failed (session %s)", session_id)
+        await q.message.reply_text("Не удалось проверить владельца тренировки. Списания нет.")
+        return
+    if not owns_session:
+        await q.message.reply_text("Владелец, дата или статус тренировки изменились. Списания нет.")
+        return
+    with closing(packages.connect()) as conn:
         if kind == "coach":
-            result = packages.record_session(conn, session_id, date)
-            note = _package_reply(result, conn)
+            result = packages.record_session(conn, session_id, date, athlete=athlete)
+            note = _package_reply(result, conn, athlete)
         else:
-            row = conn.execute(
-                "SELECT 1 FROM package_sessions WHERE session_id=?", (session_id,)
-            ).fetchone()
-            note = (
-                "ℹ️ Эта тренировка уже учтена в пакете с тренером."
-                if row else "🏃 Самостоятельная — в пакет не идёт."
-            )
-    finally:
-        conn.close()
-    rows = list(q.message.reply_markup.inline_keyboard[:1]) if q.message.reply_markup else []
-    if kind == "coach" and result.get("closed") and result["state"] == "recorded":
+            result = {}
+            pkg = packages.charged_package(conn, session_id)
+            if pkg is not None and pkg["athlete"] != athlete:
+                note = _package_reply({"state": "owner_conflict"}, conn, athlete)
+            else:
+                note = ("ℹ️ Эта тренировка уже учтена в пакете с тренером."
+                        if pkg is not None else "🏃 Самостоятельная — в пакет не идёт.")
+    markup = q.message.reply_markup
+    rows = [row for row in markup.inline_keyboard if any(button.url for button in row)] if markup else []
+    if athlete == packages.VLADIMIR and result.get("closed") and result["state"] == "recorded":
         rows.append([InlineKeyboardButton("💳 Оплатил — завести пакет", callback_data="pay:ask")])
     try:
         await q.edit_message_text(
@@ -682,27 +953,184 @@ async def _handle_package_callback(q, action: str) -> None:
         log.exception("package Telegram edit failed (session %s)", session_id)
 
 
+async def _save_draft(q, key: tuple[int, int], fact: dict, *, target: int = 0, supplement: bool = False) -> None:
+    fact.pop("partial_confirm", None)
+    fact["saving"] = True
+    try:
+        result = await asyncio.to_thread(
+            _api_import_fact, fact, fact["include_details"],
+            target_session_id=target, supplement=supplement,
+        )
+    except Exception:
+        fact.pop("saving", None)
+        log.exception("Atlas fact import error")
+        view = _draft_view(fact)
+        view["text"] = "АТЛАС не подтвердил запись. Можно повторить.\n\n" + view["text"]
+        await q.edit_message_text(**view)
+        return
+
+    fact.pop("saving", None)
+    state = result.get("state")
+    if state in ("duplicate_date", "choose_plan", "target_unavailable"):
+        _clear_choices(fact)
+        choices = result.get("sessions", [])
+        if choices:
+            fact["choices"] = choices
+            fact["choice_state"] = state
+        view = _draft_view(fact)
+        if not choices:
+            view["text"] = "Сессия изменилась. Проверь дату и повтори запись.\n\n" + view["text"]
+        await q.edit_message_text(**view)
+        return
+
+    session_id = result.get("id")
+    if not session_id or state not in ("created", "completed_plan", "duplicate_source", "supplemented"):
+        view = _draft_view(fact)
+        view["text"] = "АТЛАС не подтвердил запись. Можно повторить.\n\n" + view["text"]
+        await q.edit_message_text(**view)
+        return
+
+    pending.pop(key, None)
+    messages = {
+        "created": "✅ Тренировка записана в АТЛАС.",
+        "completed_plan": "✅ План отмечен выполненным. Исходный текст сохранён.",
+        "duplicate_source": "ℹ️ Это сообщение уже сохранено.",
+        "supplemented": "✅ Исходный текст добавлен к тренировке. Подходы сохранены.",
+    }
+    message = f"{messages[state]}\n<b>{_athlete_name(fact)}</b> · {_fmt_date(fact['date'])}"
+    slots = result.get("slots", 0)
+    if slots:
+        message += f"\nДобавлено упражнений: {slots}, подходов: {result.get('sets', 0)}."
+        remaining = len(fact["parsed"]["text_only"])
+        if remaining:
+            message += f"\nСтрок с неразобранными деталями в исходнике: {remaining}."
+    elif state in ("created", "completed_plan"):
+        message += "\nИсходный текст сохранён. Новых подходов не добавлено."
+    rows = []
+    if not fact.get("client_id"):
+        rows.append([InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")])
+    if state in ("created", "completed_plan") or (
+        state == "duplicate_source" and result.get("source_kind") != "supplement" and not supplement
+    ):
+        message += "\n\n👤 Это была тренировка с тренером?"
+        athlete = packages.OLGA if fact.get("client_id") else packages.VLADIMIR
+        rows.append(_pk_kb(session_id, fact["date"], athlete))
+    try:
+        await q.edit_message_text(
+            message, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+        )
+    except Exception:
+        log.exception("post-save Telegram edit failed (Atlas session %s already saved)", session_id)
+
+
 async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     q = update.callback_query
-    await q.answer()
     uid = update.effective_user.id
-    action = q.data
+    action = q.data or ""
 
-    if action.startswith("gym:"):
-        fact = pending.get(uid)
-        if not fact:
-            await q.edit_message_text("Нет данных. Перешли сообщение заново.")
+    if action.startswith("w:"):
+        revision, _, action = action[2:].partition(":")
+        key = next((key for key, fact in pending.items()
+                    if key[0] == uid and revision == fact.get("revision")), None)
+        if key is None:
+            await q.answer("Это старое превью. Используй последнее превью этого черновика.")
             return
-        fact["gym"] = action[len("gym:"):] or None
-        await q.edit_message_text(
-            _preview(fact), parse_mode="HTML", reply_markup=_confirm_kb(fact)
-        )
+        fact = pending[key]
+        if action == "athlete:olga" and not OLGA_CLIENT_ID:
+            await q.answer("Профиль Ольги не подключён.")
+            return
+        choosing = "client_id" not in fact
+        if choosing != (action in ("athlete:vladimir", "athlete:olga")) and action != "cancel":
+            await q.answer("Сначала подтверди спортсмена." if choosing else "Эта кнопка устарела.")
+            return
+        if action in ("confirm:parsed", "confirm:fact") and (
+            "gyms" in fact or fact.get("choices")
+            or (action == "confirm:parsed" and not fact["parsed"]["exercises"])
+        ):
+            await q.answer("Сначала закончи выбор в превью.")
+            return
+        fact["revision"] = None
+        await q.answer()
+        if action == "cancel":
+            del pending[key]
+            await q.edit_message_text("❌ Отменено.")
+        elif choosing:
+            fact["client_id"] = OLGA_CLIENT_ID if action == "athlete:olga" else 0
+            if "parsed" not in fact:
+                try:
+                    known = await asyncio.to_thread(_known_exercises)
+                except sqlite3.Error:
+                    log.exception("exercise catalog error")
+                    known = set()
+                fact["parsed"] = parse_workout(fact["workout_text"], known)
+                if not fact["gym"]:
+                    await _choose_gym(fact)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "athlete":
+            del fact["client_id"]
+            _clear_choices(fact)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "date":
+            await q.edit_message_reply_markup(reply_markup=None)
+            await _ask_date(q.message, fact, DATE_PROMPT)
+        elif action == "choose-gym":
+            _clear_choices(fact)
+            await _choose_gym(fact)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action.startswith("gym:") and fact.get("gyms") is not None:
+            choice = action.removeprefix("gym:")
+            gyms = fact["gyms"]
+            if choice == "none":
+                fact["gym"] = None
+            elif choice.isdecimal() and int(choice) < len(gyms):
+                fact["gym"] = gyms[int(choice)]
+            else:
+                return
+            del fact["gyms"]
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "confirm:parsed":
+            # Частичный разбор сохраняется только после отдельного подтверждения.
+            if fact["parsed"].get("text_only") and not fact.get("partial_confirm"):
+                fact["partial_confirm"] = True
+                await q.edit_message_text(**_draft_view(fact))
+                return
+            fact["include_details"] = True
+            await _save_draft(q, key, fact)
+        elif action == "confirm-partial":
+            fact["include_details"] = True
+            await _save_draft(q, key, fact)
+        elif action == "back":
+            fact.pop("partial_confirm", None)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "confirm:fact":
+            fact["include_details"] = False
+            await _save_draft(q, key, fact)
+        elif action.startswith("target:"):
+            chosen = next((item for item in fact.get("choices", [])
+                           if str(item["id"]) == action.removeprefix("target:")), None)
+            if chosen and chosen["status"] == "done":
+                fact["supplement_target"] = chosen
+                await q.edit_message_text(**_draft_view(fact))
+            elif chosen:
+                await _save_draft(q, key, fact, target=chosen["id"])
+        elif action == "change-target" and fact.get("supplement_target"):
+            del fact["supplement_target"]
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "confirm-supplement" and fact.get("supplement_target"):
+            await _save_draft(q, key, fact, target=fact["supplement_target"]["id"], supplement=True)
         return
 
-    if action in ("pay:ask", "pay:same", "pay:other"):
-        if action == "pay:ask":
+    if action.startswith(("confirm", "gym:")) or action == "cancel":
+        await q.answer("Эта кнопка устарела.")
+        return
+    await q.answer()
+    if action in ("pay:ask", "pay:same", "pay:other", "pay:cancel"):
+        if action == "pay:cancel":
+            awaiting_amount.discard(uid)
+            await q.edit_message_text("❌ Отменено.")
+        elif action == "pay:ask":
             await _ask_paid(q.message.reply_text)
         elif action == "pay:other":
             awaiting_amount.add(uid)
@@ -720,77 +1148,8 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                 await q.edit_message_text(
                     _create_package(last["amount"], last["sessions_total"]), parse_mode="HTML"
                 )
-        return
-
-    if action.startswith("pk:"):
+    elif action.startswith("pk:"):
         await _handle_package_callback(q, action)
-        return
-
-    if action == "cancel":
-        pending.pop(uid, None)
-        awaiting_amount.discard(uid)
-        await q.edit_message_text("❌ Отменено.")
-        return
-
-    if action not in ("confirm", "confirm:parsed", "confirm:fact"):
-        return
-    fact = pending.get(uid)
-    if not fact:
-        await q.edit_message_text("Нет данных. Перешли сообщение заново.")
-        return
-
-    include_details = action in ("confirm", "confirm:parsed")
-    await q.edit_message_text(
-        "⏳ Сохраняю тренировку с упражнениями в Atlas..."
-        if include_details else "⏳ Сохраняю факт тренировки в Atlas..."
-    )
-    try:
-        result = await asyncio.to_thread(_api_import_fact, fact, include_details)
-    except Exception as exc:
-        log.exception("Atlas import error")
-        await q.edit_message_text(
-            f"❌ Atlas не сохранил тренировку: {html.escape(str(exc))}", parse_mode="HTML"
-        )
-        return
-
-    pending.pop(uid, None)
-    session_id = result.get("id")
-    state = result.get("state")
-    imported_slots = result.get("slots", 0)
-    imported_sets = result.get("sets", 0)
-    details_text = (
-        f" Распознано: {imported_slots} упражнений, {imported_sets} подходов."
-        if imported_slots
-        else ""
-    )
-    kb_rows = [[InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")]]
-    if session_id is not None and state not in ("duplicate_date", "duplicate_source"):
-        message_suffix = "\n\n👤 Это была тренировка с тренером?"
-        kb_rows.append(_pk_kb(session_id, fact["date"]))
-    else:
-        message_suffix = ""
-    open_kb = InlineKeyboardMarkup(kb_rows)
-    if state == "duplicate_date":
-        message = f"ℹ️ На {_fmt_date(fact['date'])} тренировка уже есть. Дубликат не создавал."
-    elif state == "duplicate_source":
-        message = (
-            f"ℹ️ Это сообщение уже было записано за {_fmt_date(fact['date'])}."
-            + details_text
-        )
-    elif state == "completed_plan":
-        message = (
-            f"✅ Плановая тренировка отмечена выполненной за {_fmt_date(fact['date'])}; "
-            "текст сохранён." + details_text
-        )
-    else:
-        message = (
-            f"✅ <b>{html.escape(fact['title'])}</b> — записана за {_fmt_date(fact['date'])}."
-            + details_text
-        )
-    try:
-        await q.edit_message_text(message + message_suffix, parse_mode="HTML", reply_markup=open_kb)
-    except Exception:
-        log.exception("post-save Telegram edit failed (Atlas session %s already saved)", session_id)
 
 
 def main():
@@ -810,7 +1169,7 @@ def main():
     app.add_handler(CommandHandler("package", cmd_package))
     app.add_handler(CommandHandler("paid", cmd_paid))
     app.add_handler(
-        MessageHandler(filters.Regex(f"^({BTN_PACKAGE}|{BTN_PAID})$"), handle_menu)
+        MessageHandler(filters.Regex(f"^({BTN_PACKAGE}|{BTN_PAID}|{BTN_OLGA_PACKAGE})$"), handle_menu)
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))

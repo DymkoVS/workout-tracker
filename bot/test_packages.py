@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,45 @@ class PackagesTests(unittest.TestCase):
         self.assertTrue(packages.record_session(self.conn, "1", "2026-10-10")["closed"])
         second = packages.record_session(self.conn, "2", "2026-11-02")
         self.assertEqual((second["used"], second["total"]), (1, 2))
+
+    def test_active_packages_and_duplicate_session_are_scoped(self):
+        primary = packages.add_package(self.conn, 100, 3, "2026-10-09")
+        secondary = packages.add_package(self.conn, 200, 2, "2026-10-10", athlete=packages.OLGA)
+        fail = packages.record_session(self.conn, "20", "2026-10-09", athlete=packages.OLGA)
+        self.assertEqual(fail["state"], "no_package")
+        a = packages.record_session(self.conn, "20", "2026-10-11")
+        b = packages.record_session(self.conn, "21", "2026-10-11", athlete=packages.OLGA)
+        retry = packages.record_session(self.conn, "20", "2026-10-11", athlete=packages.OLGA)
+        self.assertEqual((a["package"]["id"], b["package"]["id"], retry["state"]),
+                         (primary, secondary, "owner_conflict"))
+        self.assertEqual(packages.used_count(self.conn, primary), 1)
+        self.assertEqual(packages.used_count(self.conn, secondary), 1)
+        self.assertEqual(packages.status_text(self.conn, str).count("Прошло 1 из 3"), 1)
+        self.assertEqual(packages.status_text(self.conn, str, packages.OLGA).count("Прошло 1 из 2"), 1)
+
+    def test_migration_keeps_all_existing_packages_and_charges_with_primary(self):
+        path = Path(self.tmp.name) / "old.db"
+        legacy = sqlite3.connect(path)
+        legacy.executescript(
+            """CREATE TABLE packages (
+                id INTEGER PRIMARY KEY, paid_at TEXT, amount INTEGER, sessions_total INTEGER,
+                receipt_path TEXT, closed_at TEXT
+            );
+            CREATE TABLE package_sessions (
+                session_id TEXT PRIMARY KEY, package_id INTEGER, date TEXT, created_at TEXT
+            );
+            INSERT INTO packages VALUES(2,'2026-10-09',100,3,'receipt',NULL);
+            INSERT INTO package_sessions VALUES('20',2,'2026-10-10','2026-10-10 13:00:00');"""
+        )
+        legacy.close()
+        for _ in range(2):
+            migrated = packages.connect(path)
+            try:
+                self.assertEqual(packages.open_package(migrated)["receipt_path"], "receipt")
+                self.assertEqual(packages.used_count(migrated, 2), 1)
+                self.assertIsNone(packages.last_package(migrated, packages.OLGA))
+            finally:
+                migrated.close()
 
     def test_payment_text_uses_last_amount_and_phone(self):
         packages.add_package(self.conn, 27500, 10, "2026-10-09 17:40")

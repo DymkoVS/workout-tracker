@@ -99,8 +99,10 @@ Push to `master` → GitHub Actions (`.github/workflows/deploy.yml`) → SSH int
 
 Операционный Telegram-адаптер деплоится отдельно командой `bash bot/deploy.sh`;
 он работает как systemd `workout-bot` из `/opt/workout-bot/fact_bot.py` и
-загружает `/opt/workout-bot/workout_parser.py`; эта же команда устанавливает
-`/opt/workout-bot/backfill_fact_details.py`.
+загружает `/opt/workout-bot/workout_parser.py` и общий
+`/opt/workout-bot/exercise_catalog.py`; эта же команда устанавливает
+`/opt/workout-bot/backfill_fact_details.py`. Скрипт берёт файлы из своего
+каталога и сверяет SHA-256 после загрузки.
 
 ## Key Domain Concepts
 
