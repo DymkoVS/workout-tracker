@@ -46,6 +46,29 @@ _INLINE_EXERCISE_SLASH_RE = re.compile(
 )
 _SPACE_RE = re.compile(r"\s+")
 
+# Контракт от 27.11.2026 (решение владельца): план повторов в названии —
+# это подсказка по подходам, а не вес; веса следующей строкой принадлежат
+# упражнению выше. «4×12-15» при наличии плана — 4 подхода по 12–15.
+_REP_PLAN_RE = re.compile(r"(?<![\d.,])\d{1,2}(?:\s*[-–—]\s*\d{1,2})+(?![\d.,])")
+_WEIGHT_LINE_WORDS_RE = re.compile(r"(?i)\b(?:по|кг|до|на|и|отказ|шт)\b")
+
+
+def _strip_rep_plan(prefix: str) -> str:
+    match = _REP_PLAN_RE.search(prefix)
+    if not match:
+        return prefix
+    return prefix[:match.start()]
+
+
+def _is_weight_line(line: str) -> bool:
+    """Строка без названия упражнения: веса/повторы, возможно с «по», «кг»."""
+    if _TELEGRAM_META_RE.match(line) or _NUMBERED_RE.match(line):
+        return False
+    remainder = _WEIGHT_LINE_WORDS_RE.sub(" ", line)
+    if re.search(r"[A-Za-zА-Яа-яЁё]", remainder):
+        return False
+    return bool(_TOKEN_RE.search(line) or re.search(r"\d", line))
+
 
 def _number(value: str) -> float:
     return float(value.replace(",", "."))
@@ -137,7 +160,9 @@ def _parse_token(match: re.Match[str]) -> list[dict[str, Any]] | None:
     } for _ in range(count)]
 
 
-def _parse_segment(segment: str, known_names: set[str] | None) -> tuple[dict[str, Any] | None, str | None]:
+def _parse_segment(
+    segment: str, known_names: set[str] | None, plan: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     # Явно названное упражнение и недвусмысленная запись «подходы по повторы».
     crunches = re.fullmatch(r"пресс:\s*(\d+) по (\d+)\.\s*прямые скручивания без косых\.?", segment, re.I)
     if crunches:
@@ -149,7 +174,8 @@ def _parse_segment(segment: str, known_names: set[str] | None) -> tuple[dict[str
     if not matches:
         return None, "не разобраны подходы"
 
-    prefix = segment[:matches[0].start()]
+    prefix = _strip_rep_plan(segment[:matches[0].start()])
+    prefix = re.sub(r"(?i)\s+по\s*$", "", prefix)
     name = _clean_name(prefix)
     if (
         not name or prefix.endswith("-") or re.match(r"супер|трисет|дропсет", name, re.I)
@@ -168,6 +194,20 @@ def _parse_segment(segment: str, known_names: set[str] | None) -> tuple[dict[str
     sets: list[dict[str, Any]] = []
     warning = None
     for match in matches:
+        # «4×12-15» при известном плане — 4 подхода по 12–15, а не 4 кг.
+        if plan and match.group("rhi") and not match.group("unit") and not match.group("count"):
+            count = _number(match.group("wlo"))
+            if count.is_integer() and 1 <= int(count) <= 8:
+                for _ in range(int(count)):
+                    sets.append({
+                        "weight": None,
+                        "reps": int(match.group("rlo")),
+                        "note": "план " + _range_text(match.group("rlo"), match.group("rhi"))
+                                + "; вес не указан",
+                        "notation": _SPACE_RE.sub(" ", match.group("whole")).strip(),
+                        "estimated": True,
+                    })
+                continue
         # shortcut: пары вроде 4×15 оставляем в тексте до подтверждения формата.
         if (
             not any(match.group(k) for k in (
@@ -188,8 +228,8 @@ def _parse_segment(segment: str, known_names: set[str] | None) -> tuple[dict[str
     return {"name": name, "sets": sets}, warning
 
 
-def _segments(lines: list[str]) -> tuple[list[tuple[str, int]], set[int]]:
-    segments: list[tuple[str, int]] = []
+def _segments(lines: list[str]) -> tuple[list[tuple[str, int, str | None]], set[int]]:
+    segments: list[tuple[str, int, str | None]] = []
     text_only: set[int] = set()
     current_superset = False
     for index, original in enumerate(lines):
@@ -201,7 +241,9 @@ def _segments(lines: list[str]) -> tuple[list[tuple[str, int]], set[int]]:
         if numbered:
             content = numbered.group(2).strip()
             parts = [part for part in _INLINE_EXERCISE_SLASH_RE.split(content) if part.strip()]
-            segments.extend((part, index) for part in parts)
+            plan_match = _REP_PLAN_RE.search(content)
+            plan = plan_match.group(0) if plan_match else None
+            segments.extend((part, index, plan) for part in parts)
             current_superset = bool(re.match(r"супер\s*(?:сет|серия)\s*:", content, re.I))
             if "супер" in content.casefold():
                 text_only.add(index)
@@ -209,7 +251,8 @@ def _segments(lines: list[str]) -> tuple[list[tuple[str, int]], set[int]]:
 
         if line.startswith("/") or (current_superset and _TOKEN_RE.search(line)
                                     and re.match(r"^[A-Za-zА-Яа-яЁё]", line)):
-            segments.append((line.lstrip("/ "), index))
+            plan_match = _REP_PLAN_RE.search(line)
+            segments.append((line.lstrip("/ "), index, plan_match.group(0) if plan_match else None))
             continue
 
         # В исходнике остаются только строки с числами: зал, заголовок и
@@ -231,10 +274,23 @@ def parse_workout(text: str, known_names: set[str] | None = None) -> dict[str, A
     """Разбирает однозначные подходы, остальное оставляет в исходных строках."""
     lines = text.splitlines()
     segments, text_only = _segments(lines)
+    # «1. Тяга гантели к поясу» и веса следующей строкой — одно упражнение.
+    merged: list[tuple[str, int, str | None]] = []
+    for segment, index, plan in segments:
+        if not _TOKEN_RE.search(segment) and index + 1 < len(lines):
+            raw_next = lines[index + 1]
+            next_line = _SPACE_RE.sub(
+                " ", _MULTIPLY_BETWEEN_DIGITS_RE.sub("×", raw_next).replace("✕", "×")
+            ).strip()
+            if _is_weight_line(next_line):
+                segment = f"{segment} {next_line}".strip()
+                text_only.discard(index + 1)
+        merged.append((segment, index, plan))
+    segments = merged
     warnings: list[str] = []
     exercises: list[dict[str, Any]] = []
-    for segment, index in segments:
-        exercise, warning = _parse_segment(segment, known_names)
+    for segment, index, plan in segments:
+        exercise, warning = _parse_segment(segment, known_names, plan)
         if warning:
             warnings.append(warning)
         # АТЛАС принимает до 30 упражнений. Длинный исходник сохраняется целиком.

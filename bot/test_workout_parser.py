@@ -112,13 +112,14 @@ class WorkoutParserTests(unittest.TestCase):
         self.assertEqual([x["name"] for x in got["exercises"]], ["Жим платформы"])
         self.assertTrue(any("несколько дат" in warning for warning in got["warnings"]))
 
-    def test_numeric_continuations_are_skipped(self):
+    def test_weight_line_belongs_to_previous_header(self):
+        # Контракт 27.11.2026: веса следующей строкой относятся к упражнению выше.
         got = parser.parse_workout("""Тренировка 1. Квадры/голень.
 1. Жим платформы 20-15-12-10-10-10
 50, 75, 100, 150×3
 2. Приведения 40×15, 50×15×3""")
-        self.assertEqual([x["name"] for x in got["exercises"]], ["Приведения"])
-        self.assertTrue(got["warnings"])
+        self.assertEqual([x["name"] for x in got["exercises"]], ["Жим платформы", "Приведения"])
+        self.assertEqual(got["exercises"][0]["sets"][0]["weight"], 150)
 
     def test_ambiguous_notation_and_unknown_titles_preserved_in_source_order(self):
         unresolved = [
@@ -136,8 +137,35 @@ class WorkoutParserTests(unittest.TestCase):
         ]
         known = {"сведения в кроссовере", "тяга", "жим", "отжимания от пола"}
         got = parser.parse_workout("\n".join(["1. Тяга 40×8", *unresolved]), known)
-        self.assertEqual([e["name"] for e in got["exercises"]], ["Тяга"])
-        self.assertEqual(got["text_only"], unresolved)
+        # Контракт 27.11.2026: план повторов в названии больше не мешает разбору.
+        self.assertEqual([e["name"] for e in got["exercises"]], ["Тяга", "Жим"])
+        still_unresolved = [line for line in unresolved if line.strip() != "4. Жим 15-12-10-10 40×10"]
+        self.assertEqual(got["text_only"], still_unresolved)
+
+    def test_rep_plan_is_not_weight(self):
+        got = parser.parse_workout(
+            "1. Суперсерия: жим в тренажёре на верх груди 15-12-10-10. "
+            "По 25×15, по 35×12, по 40×12×2"
+        )
+        self.assertEqual(len(got["exercises"]), 1)
+        self.assertEqual(got["exercises"][0]["name"], "жим в тренажёре на верх груди")
+        self.assertEqual([(s["weight"], s["reps"]) for s in got["exercises"][0]["sets"]],
+                         [(25, 15), (35, 12), (40, 12), (40, 12)])
+
+    def test_sets_times_reps_uses_plan_context(self):
+        got = parser.parse_workout(
+            "1. Суперсерия: жим 15-12-10-10/сведения с нижних блоков 4×12-15"
+        )
+        names = [e["name"] for e in got["exercises"]]
+        self.assertIn("сведения с нижних блоков", names)
+        sets = next(e for e in got["exercises"] if e["name"] == "сведения с нижних блоков")["sets"]
+        self.assertEqual(len(sets), 4)
+        self.assertTrue(all(s["weight"] is None and s["reps"] == 12 for s in sets))
+
+    def test_weight_line_merges_into_named_header(self):
+        got = parser.parse_workout("1. Тяга гантели к поясу\n25×15, 30×15, 32×15")
+        self.assertEqual([e["name"] for e in got["exercises"]], ["Тяга гантели к поясу"])
+        self.assertEqual(len(got["exercises"][0]["sets"]), 3)
 
     def test_superset_components_and_explicit_crunches(self):
         source = (
