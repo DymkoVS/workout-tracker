@@ -98,6 +98,9 @@ HEALTH_REMINDER_DELAY_MIN = max(0, int(os.getenv("HEALTH_REMINDER_DELAY_MIN", "1
 HEALTH_RECONCILE_STATE = Path(
     os.getenv("HEALTH_RECONCILE_STATE", str(_DIR / "health_reconcile_state.json"))
 )
+# Пользовательский текст обновления и отметка об уже отправленном.
+RELEASE_NOTE_FILE = _DIR / "RELEASE_NOTE"
+RELEASE_STATE = Path(os.getenv("WORKOUT_BOT_RELEASE_STATE", str(_DIR / "release_state.json")))
 STRENGTH_TYPES = ("traditionalStrengthTraining", "functionalStrengthTraining")
 
 # Ключ черновика — (пользователь, исходное сообщение Telegram).
@@ -241,6 +244,49 @@ def _save_reconcile_state(state: dict) -> None:
     tmp.replace(HEALTH_RECONCILE_STATE)
 
 
+def _release_note() -> str:
+    try:
+        return RELEASE_NOTE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _release_digest(note: str) -> str:
+    return hashlib.sha256(note.encode()).hexdigest()[:16]
+
+
+def _pending_release_note() -> str | None:
+    """Возвращает текст обновления, если он ещё не отправлялся."""
+    note = _release_note()
+    if not note:
+        return None
+    try:
+        state = json.loads(RELEASE_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        state = {}
+    if isinstance(state, dict) and state.get("note_sha") == _release_digest(note):
+        return None
+    return note
+
+
+def _mark_release_sent() -> None:
+    note = _release_note()
+    if not note:
+        return
+    RELEASE_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RELEASE_STATE.with_suffix(RELEASE_STATE.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(
+            {"note_sha": _release_digest(note), "sent_at": datetime.now(timezone.utc).isoformat()},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(tmp, 0o600)
+    tmp.replace(RELEASE_STATE)
+
+
 def _workout_ended_at(workout: dict) -> datetime | None:
     try:
         start = datetime.strptime(
@@ -335,18 +381,22 @@ async def _health_reconcile_loop(application: Application) -> None:
 
 
 async def _post_init(application: Application) -> None:
-    try:  # показать постоянное меню без /start
-        if getattr(application, "bot", None) is None:
-            raise LookupError("no bot")
-        await application.bot.send_message(
-            chat_id=ALLOWED_USER_ID,
-            text="Обновил бота: внизу кнопки «📦 Пакет» и «💳 Оплатил».",
-            reply_markup=MENU_KB,
-        )
-    except LookupError:
-        pass
-    except Exception:
-        log.exception("menu push failed")
+    note = _pending_release_note()
+    if note:
+        try:
+            if getattr(application, "bot", None) is None:
+                raise LookupError("no bot")
+            await application.bot.send_message(
+                chat_id=ALLOWED_USER_ID,
+                text=f"🔄 <b>Бот обновлён.</b>\n\n{html.escape(note)}",
+                parse_mode="HTML",
+                reply_markup=MENU_KB,
+            )
+            _mark_release_sent()
+        except LookupError:
+            pass
+        except Exception:
+            log.exception("release note push failed")
     # post_init вызывается до Application.start(), поэтому PTB create_task здесь
     # предупреждает, что не сможет дождаться задачи. Храним asyncio-задачу сами
     # и явно завершаем её в post_shutdown.

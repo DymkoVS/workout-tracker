@@ -613,5 +613,42 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(bot.ALLOWED_USER_ID, bot.pending)
 
 
+class ReleaseNoteTests(unittest.IsolatedAsyncioTestCase):
+    def test_release_note_is_sent_once_per_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            note = Path(td) / "RELEASE_NOTE"
+            state = Path(td) / "release_state.json"
+            with patch.object(bot, "RELEASE_NOTE_FILE", note), patch.object(bot, "RELEASE_STATE", state):
+                self.assertIsNone(bot._pending_release_note())
+                note.write_text("Первое обновление", encoding="utf-8")
+                self.assertEqual(bot._pending_release_note(), "Первое обновление")
+                bot._mark_release_sent()
+                self.assertIsNone(bot._pending_release_note())
+                note.write_text("Второе обновление", encoding="utf-8")
+                self.assertEqual(bot._pending_release_note(), "Второе обновление")
+
+    async def test_post_init_reports_release_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            note = Path(td) / "RELEASE_NOTE"
+            state = Path(td) / "release_state.json"
+            note.write_text("Новый разбор тренировок", encoding="utf-8")
+
+            def consume(coro, **kwargs):
+                coro.close()
+                return SimpleNamespace()
+
+            app = SimpleNamespace(
+                bot=SimpleNamespace(send_message=AsyncMock()), bot_data={},
+            )
+            with patch.object(bot, "RELEASE_NOTE_FILE", note), patch.object(bot, "RELEASE_STATE", state), \
+                    patch.object(bot.asyncio, "create_task", side_effect=consume):
+                await bot._post_init(app)
+                await bot._post_init(app)
+            self.assertEqual(app.bot.send_message.call_count, 1)
+            text = app.bot.send_message.call_args.kwargs["text"]
+            self.assertIn("Бот обновлён", text)
+            self.assertIn("Новый разбор тренировок", text)
+
+
 if __name__ == "__main__":
     unittest.main()
