@@ -70,6 +70,15 @@ class WorkoutParserTests(unittest.TestCase):
         self.assertIn("12–15", last["note"])
         self.assertIn("нижняя граница", last["note"])
 
+    def test_plus_rub_without_per_is_a_weight(self):
+        got = parser.parse_workout(
+            "1. Жим в рычаге на верх груди 2,5 + руб×12",
+            {"жим в рычаге на верх груди"},
+        )
+        self.assertEqual([(s["weight"], s["reps"]) for s in got["exercises"][0]["sets"]],
+                         [(3.5, 12)])
+        self.assertEqual(got["warnings"], [])
+
     def test_plus_rub_does_not_change_extra_plate_notation(self):
         got = parser.parse_workout("1. Платформа +50×12, 100×10")
         self.assertEqual([(s["weight"], s["reps"]) for s in got["exercises"][0]["sets"]],

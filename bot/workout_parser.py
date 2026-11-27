@@ -170,7 +170,9 @@ def _parse_segment(segment: str, known_names: set[str] | None) -> tuple[dict[str
     for match in matches:
         # shortcut: пары вроде 4×15 оставляем в тексте до подтверждения формата.
         if (
-            not any(match.group(k) for k in ("body", "unit", "per", "plus", "whi", "count", "count_paren"))
+            not any(match.group(k) for k in (
+                "body", "unit", "per", "plus", "whi", "count", "count_paren", "add_rub",
+            ))
             and _number(match.group("wlo")) <= 12
         ):
             warning = "вес или число подходов"
