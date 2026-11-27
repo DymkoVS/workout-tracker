@@ -73,7 +73,7 @@ class FactFirstTests(unittest.TestCase):
         }
         preview = bot._preview(fact)
         self.assertIn("2 упражнений, 5 подходов", preview)
-        self.assertIn("150×?", preview)
+        self.assertIn("150×8", preview)
         callbacks = [
             button.callback_data
             for row in bot._draft_view(fact)["reply_markup"].inline_keyboard
@@ -398,12 +398,39 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
             {"state": "choose_plan", "sessions": [{"id": 31, "label": "План", "status": "planned"}]},
             {"state": "completed_plan", "id": 31, "slots": 1, "sets": 1},
         ]) as api:
-            plan = await self._tap(self._button(msg, "confirm:parsed"))
+            partial = await self._tap(self._button(msg, "confirm:parsed"))
+            text = partial.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("Разобрано не всё: 1 строка", text)
+            self.assertIn("2. Сведения 3к до 15×3", text)
+            api.assert_not_called()
+            plan = await self._tap(self._button(msg, "confirm-partial"))
             self.assertIn("какой план отметить выполненным", plan.edit_message_text.call_args.kwargs["text"])
             await self._tap(self._button(msg, "target:31"))
         self.assertEqual(api.call_args.args[2]["target_session_id"], 31)
         self.assertEqual(api.call_args.args[2]["source_text"], msg.text)
         self.assertEqual(len(api.call_args.args[2]["exercises"]), 1)
+
+    async def test_partial_parse_requires_confirmation_and_can_return(self):
+        msg = await self._text("FitGround\n1. Тяга 40×8\n  2. Сведения 3к до 15×3")
+        await self._select(msg, "vladimir")
+        with patch.object(bot, "_api") as api:
+            partial = await self._tap(self._button(msg, "confirm:parsed"))
+            text = partial.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("Разобрано не всё: 1 строка", text)
+            self.assertIn("2. Сведения 3к до 15×3", text)
+            api.assert_not_called()
+            back = await self._tap(self._button(msg, "back"))
+            self.assertIn("Парсер", back.edit_message_text.call_args.kwargs["text"])
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 72}) as api:
+            await self._tap(self._button(msg, "confirm:fact"))
+        self.assertEqual(api.call_args.args[2]["exercises"], [])
+
+    async def test_complete_parse_saves_without_partial_confirmation(self):
+        msg = await self._text("FitGround\n1. Тяга 40×8")
+        await self._select(msg, "vladimir")
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 73}) as api:
+            await self._tap(self._button(msg, "confirm:parsed"))
+        self.assertEqual(api.call_args.args[2]["exercises"][0]["name"], "Тяга")
 
     async def test_unavailable_catalog_still_allows_original_to_be_saved(self):
         msg = await self._text("Тренировка в FitGround\n1. Тяга 40×8")

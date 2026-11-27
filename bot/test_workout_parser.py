@@ -46,9 +46,36 @@ class WorkoutParserTests(unittest.TestCase):
         self.assertEqual(sum(len(x["sets"]) for x in got["exercises"]), 21)
         self.assertEqual(got["exercises"][0]["sets"][1]["weight"], 40)
         self.assertEqual(got["exercises"][0]["sets"][2]["reps"], 12)
-        self.assertTrue(got["exercises"][3]["sets"][-1]["estimated"])
-        self.assertIsNone(got["exercises"][3]["sets"][-1]["reps"])
+        self.assertFalse(got["exercises"][3]["sets"][-1]["estimated"])
+        self.assertEqual(got["exercises"][3]["sets"][-1]["reps"], 8)
         self.assertIn("8–10", got["exercises"][3]["sets"][-1]["note"])
+
+    def test_rub_unit_and_rep_range_have_explicit_rules(self):
+        got = parser.parse_workout(
+            "1. Жим в рычаге на верх груди по рублю ×15, по 2,5 + руб *12*3\n"
+            "2. Разгибания на трицепс 18×15, 27*12-15",
+            {"жим в рычаге на верх груди", "разгибания на трицепс"},
+        )
+        self.assertEqual(got["warnings"], [])
+        self.assertEqual(got["text_only"], [])
+        press = got["exercises"][0]["sets"]
+        self.assertEqual([(s["weight"], s["reps"]) for s in press],
+                         [(1, 15), (3.5, 12), (3.5, 12), (3.5, 12)])
+        self.assertIn("на сторону", press[0]["note"])
+        self.assertIn("1 кг", press[1]["note"])
+        self.assertFalse(any(s["estimated"] for s in press))
+        last = got["exercises"][1]["sets"][-1]
+        self.assertEqual((last["weight"], last["reps"]), (27, 12))
+        self.assertFalse(last["estimated"])
+        self.assertIn("12–15", last["note"])
+        self.assertIn("нижняя граница", last["note"])
+
+    def test_plus_rub_does_not_change_extra_plate_notation(self):
+        got = parser.parse_workout("1. Платформа +50×12, 100×10")
+        self.assertEqual([(s["weight"], s["reps"]) for s in got["exercises"][0]["sets"]],
+                         [(50, 12), (100, 10)])
+        self.assertIn("дополнительный вес", got["exercises"][0]["sets"][0]["note"])
+        self.assertNotIn("рубль", got["exercises"][0]["sets"][0]["note"])
 
     def test_recent_full_body_b_and_superset_component(self):
         got = parser.parse_workout(FULL_BODY_B)
@@ -140,7 +167,13 @@ class WorkoutParserTests(unittest.TestCase):
     def test_asterisk_is_not_confused_with_bullet(self):
         got = parser.parse_workout("• заметка\n1. Платформа 40×10")
         self.assertEqual([x["name"] for x in got["exercises"]], ["Платформа"])
-        self.assertIn("• заметка", got["text_only"])
+        self.assertNotIn("• заметка", got["text_only"])
+        self.assertEqual(got["warnings"], [])
+
+    def test_context_lines_without_numbers_are_not_unparsed(self):
+        got = parser.parse_workout("FitGround\nПосле отпуска\n1. Платформа 40×10")
+        self.assertEqual([x["name"] for x in got["exercises"]], ["Платформа"])
+        self.assertEqual(got["text_only"], [])
 
     def test_telegram_export_metadata_is_ignored(self):
         got = parser.parse_workout("""Telegram message6266 · 15 August 2026, 20:28:02 · Александра

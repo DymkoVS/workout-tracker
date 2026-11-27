@@ -414,6 +414,14 @@ def _classify_title(text: str) -> str:
     return base + (" · " + " · ".join(qualifiers) if qualifiers else "")
 
 
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return few
+    return many
+
+
 def _fmt_date(iso: str) -> str:
     try:
         d = datetime.strptime(iso, "%Y-%m-%d")
@@ -442,15 +450,25 @@ def _preview(fact: dict) -> str:
         if len(exercises) > 8:
             source_block.append(f"Ещё упражнений: {len(exercises) - 8}.")
         if parsed.get("estimated_sets"):
-            source_block.append("≈ Диапазоны и условные единицы останутся в тексте и заметках к подходам.")
+            source_block.append(
+                "≈ Часть подходов записана по правилу: диапазоны — нижней границей, "
+                "«до отказа» и нестандартные единицы — без точного числа; подробности в заметках."
+            )
     else:
         source_block.append("Уверенных подходов нет. Можно сохранить тренировку с исходным текстом.")
 
     text_only = parsed.get("text_only", [])
     if text_only:
-        source_block.extend(("", f"Требуют просмотра исходника: {len(text_only)} строк."))
-        for line in text_only[:3]:
-            source_block.append(f"<pre>{html.escape(line[:140] + ('…' if len(line) > 140 else ''))}</pre>")
+        source_block.extend((
+            "",
+            f"⚠️ <b>Не разобрано: {len(text_only)} "
+            f"{_plural(len(text_only), 'строка', 'строки', 'строк')}</b> — "
+            "в подходы не попадут, останутся в исходном тексте:",
+        ))
+        for line in text_only[:6]:
+            source_block.append(f"<pre>{html.escape(line[:160] + ('…' if len(line) > 160 else ''))}</pre>")
+        if len(text_only) > 6:
+            source_block.append(f"…и ещё {len(text_only) - 6}.")
     source_block.extend(("", "Полный исходный текст сохранится в АТЛАСЕ."))
     return "\n".join(
         [
@@ -485,6 +503,29 @@ def _draft_view(fact: dict) -> dict:
         rows.append([button("Отмена", "cancel")])
         return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
 
+    if fact.get("partial_confirm"):
+        text_only = fact["parsed"].get("text_only") or []
+        lines = [
+            f"<pre>{html.escape(line[:160] + ('…' if len(line) > 160 else ''))}</pre>"
+            for line in text_only[:8]
+        ]
+        if len(text_only) > 8:
+            lines.append(f"…и ещё {len(text_only) - 8}.")
+        text = "\n".join([
+            f"⚠️ <b>Разобрано не всё: {len(text_only)} "
+            f"{_plural(len(text_only), 'строка', 'строки', 'строк')}</b>",
+            "Эти строки не станут подходами, но сохранятся в исходном тексте дословно:",
+            *lines,
+            "",
+            "Сохранить тренировку с частичным разбором?",
+        ])
+        rows = [
+            [button("✅ Да, сохранить частично", "confirm-partial")],
+            [button("↩️ Вернуться к разбору", "back")],
+            [button("❌ Отмена", "cancel")],
+        ]
+        return {"text": text, "parse_mode": "HTML", "reply_markup": InlineKeyboardMarkup(rows)}
+
     text = _preview(fact)
     rows = []
     choices = fact.get("choices")
@@ -517,7 +558,12 @@ def _draft_view(fact: dict) -> dict:
         rows.append([button("— без зала", "gym:none")])
     else:
         if fact["parsed"].get("exercises"):
-            rows.append([button("✅ Сохранить с разобранными подходами", "confirm:parsed")])
+            unparsed = len(fact["parsed"].get("text_only") or [])
+            label = (
+                f"⚠️ Сохранить частично · не разобрано {unparsed}"
+                if unparsed else "✅ Сохранить с разобранными подходами"
+            )
+            rows.append([button(label, "confirm:parsed")])
         rows.append([button("📌 Сохранить только факт и текст", "confirm:fact")])
     settings = [button("📅 Изменить дату", "date")]
     if "gyms" not in fact:
@@ -532,6 +578,7 @@ def _clear_choices(fact: dict) -> None:
     fact.pop("choices", None)
     fact.pop("choice_state", None)
     fact.pop("supplement_target", None)
+    fact.pop("partial_confirm", None)
 
 
 DATE_PROMPT = "Ответь на это сообщение датой в формате ДД.ММ.ГГГГ."
@@ -857,6 +904,7 @@ async def _handle_package_callback(q, action: str) -> None:
 
 
 async def _save_draft(q, key: tuple[int, int], fact: dict, *, target: int = 0, supplement: bool = False) -> None:
+    fact.pop("partial_confirm", None)
     fact["saving"] = True
     try:
         result = await asyncio.to_thread(
@@ -992,8 +1040,22 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                 return
             del fact["gyms"]
             await q.edit_message_text(**_draft_view(fact))
-        elif action in ("confirm:parsed", "confirm:fact"):
-            fact["include_details"] = action == "confirm:parsed"
+        elif action == "confirm:parsed":
+            # Частичный разбор сохраняется только после отдельного подтверждения.
+            if fact["parsed"].get("text_only") and not fact.get("partial_confirm"):
+                fact["partial_confirm"] = True
+                await q.edit_message_text(**_draft_view(fact))
+                return
+            fact["include_details"] = True
+            await _save_draft(q, key, fact)
+        elif action == "confirm-partial":
+            fact["include_details"] = True
+            await _save_draft(q, key, fact)
+        elif action == "back":
+            fact.pop("partial_confirm", None)
+            await q.edit_message_text(**_draft_view(fact))
+        elif action == "confirm:fact":
+            fact["include_details"] = False
             await _save_draft(q, key, fact)
         elif action.startswith("target:"):
             chosen = next((item for item in fact.get("choices", [])

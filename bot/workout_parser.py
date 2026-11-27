@@ -25,6 +25,7 @@ _TOKEN_RE = re.compile(
        (?P<wlo>{_NUMBER})
        (?:\s*(?:кг\s*)?[-–—]\s*(?P<whi>{_NUMBER})\s*(?:кг)?)?
        \s*(?P<unit>кг|к(?:уб(?:а|ов)?)?|плюх(?:а|и)?|зам(?:ок|ка|ков))?
+       (?:\s*\+\s*(?P<add_rub>руб(?:ль|ля)?))?
       )
       \s*{_MULTIPLY}\s*
       (?:(?P<upto>до\s*)?(?P<rlo>\d+)(?:\s*[-–—]\s*(?P<rhi>\d+))?|(?P<failure>отказ\w*))
@@ -83,7 +84,12 @@ def _parse_token(match: re.Match[str]) -> list[dict[str, Any]] | None:
     reps = None
     notes: list[str] = []
     if body:
-        notes.append(f"вес: {body}")
+        if body == "по рублю":
+            # «Рубль» — блин 1 кг, запись всегда на одну сторону рычага.
+            weight = 1.0
+            notes.append("«рубль» = 1 кг на сторону")
+        else:
+            notes.append(f"вес: {body}")
     elif unit and unit != "кг":
         notes.append(f"вес в условных единицах: {source}")
     elif match.group("whi"):
@@ -92,6 +98,10 @@ def _parse_token(match: re.Match[str]) -> list[dict[str, Any]] | None:
         weight = _number(match.group("wlo"))
         if not 0 < weight <= 1000:
             return None
+        if match.group("add_rub"):
+            # «2,5 + руб» = 2,5 кг + блин 1 кг, тоже на сторону.
+            weight += 1.0
+            notes.append("«рубль» = 1 кг на сторону")
     if match.group("per"):
         notes.append("вес указан на сторону/в руку")
     if match.group("plus"):
@@ -102,7 +112,14 @@ def _parse_token(match: re.Match[str]) -> list[dict[str, Any]] | None:
     elif match.group("upto"):
         notes.append(f"до {match.group('rlo')} повторов")
     elif match.group("rhi"):
-        notes.append("диапазон повторов " + _range_text(match.group("rlo"), match.group("rhi")))
+        # Диапазон повторов записывается нижней границей; верхняя остаётся в заметке.
+        reps = int(match.group("rlo"))
+        if not 0 < reps <= 500:
+            return None
+        notes.append(
+            "диапазон повторов " + _range_text(match.group("rlo"), match.group("rhi"))
+            + "; записана нижняя граница"
+        )
     else:
         reps = int(match.group("rlo"))
         if not 0 < reps <= 500:
@@ -114,8 +131,8 @@ def _parse_token(match: re.Match[str]) -> list[dict[str, Any]] | None:
     return [{
         "weight": weight, "reps": reps, "note": "; ".join(notes),
         "notation": source, "estimated": bool(
-            match.group("whi") or match.group("rhi") or match.group("upto")
-            or match.group("failure") or (unit and unit != "кг") or body == "по рублю"
+            match.group("whi") or match.group("upto")
+            or match.group("failure") or (unit and unit != "кг")
         ),
     } for _ in range(count)]
 
@@ -193,7 +210,10 @@ def _segments(lines: list[str]) -> tuple[list[tuple[str, int]], set[int]]:
             segments.append((line.lstrip("/ "), index))
             continue
 
-        text_only.add(index)
+        # В исходнике остаются только строки с числами: зал, заголовок и
+        # пояснения без цифр не являются неразобранными подходами.
+        if re.search(r"\d", line):
+            text_only.add(index)
     return segments, text_only
 
 
