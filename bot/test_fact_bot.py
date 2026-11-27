@@ -336,10 +336,10 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
                          (a.text, 40))
         self.assertNotIn("client_id", vladimir)
         self.assertTrue(olga["explicit_actions"])
-        for saved, callback in ((saved_b, "pk:coach:olga:81:2026-11-18"),
-                                (saved_a, "pk:coach:vladimir:71:2026-11-18")):
-            buttons = saved.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
-            self.assertEqual(buttons[-1][0].callback_data, callback)
+        # У Ольги пакетов нет — вопрос про тренера не задаётся.
+        self.assertIsNone(saved_b.edit_message_text.call_args.kwargs["reply_markup"])
+        buttons = saved_a.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(buttons[-1][0].callback_data, "pk:coach:vladimir:71:2026-11-18")
         self.assertFalse(bot.pending)
 
     async def test_canceled_draft_and_stale_buttons_cannot_touch_another(self):
@@ -538,8 +538,13 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.get("client_id"), 87 if athlete == "olga" else None)
             self.assertEqual(request["source_text"], text)
             self.assertEqual(request["source_id"], bot._source_id("2026-11-18", text))
-            buttons = result.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
-            self.assertEqual(buttons[-1][0].callback_data, f"pk:coach:{athlete}:9:2026-11-18")
+            markup = result.edit_message_text.call_args.kwargs["reply_markup"]
+            if athlete == "vladimir":
+                buttons = markup.inline_keyboard
+                self.assertEqual(buttons[-1][0].callback_data, f"pk:coach:{athlete}:9:2026-11-18")
+            else:
+                # Пакеты ведём только у Владимира (решение 27.11.2026).
+                self.assertIsNone(markup)
 
     async def test_olga_marker_with_missing_card_never_falls_back_to_primary(self):
         with patch.object(bot, "OLGA_CLIENT_ID", 0), patch.object(bot, "_api") as api:
