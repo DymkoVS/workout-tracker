@@ -82,8 +82,6 @@ ALLOWED_USER_ID = int(os.environ["ALLOWED_TELEGRAM_USER_ID"])
 # This login stays the owner for HealthKit and the anchor for the trainer's roster.
 CLIENT_LOGIN = os.getenv("ATLAS_CLIENT_LOGIN", "Vladimir")
 OLGA_CLIENT_ID = int(os.getenv("ATLAS_OLGA_CLIENT_ID") or "0")
-# Пакеты ведём только у Владимира: у Ольги их нет (решение 27.11.2026).
-OLGA_PACKAGES = False
 if OLGA_CLIENT_ID < 0:
     raise ValueError("ATLAS_OLGA_CLIENT_ID must be a positive Atlas client ID")
 API_BASE_URL = os.getenv("ATLAS_API_BASE_URL", "http://localhost:8090").rstrip("/")
@@ -714,7 +712,7 @@ BTN_PACKAGE = "📦 Пакет"
 BTN_PAID = "💳 Оплатил"
 BTN_OLGA_PACKAGE = "📦 Пакет Ольги"
 MENU_KB = ReplyKeyboardMarkup(
-    [[BTN_PACKAGE, BTN_PAID]] + ([[BTN_OLGA_PACKAGE]] if OLGA_CLIENT_ID and OLGA_PACKAGES else []),
+    [[BTN_PACKAGE, BTN_PAID]] + ([[BTN_OLGA_PACKAGE]] if OLGA_CLIENT_ID else []),
     resize_keyboard=True, is_persistent=True,
 )
 awaiting_amount: set[int] = set()
@@ -1012,7 +1010,7 @@ async def _save_draft(q, key: tuple[int, int], fact: dict, *, target: int = 0, s
     if not fact.get("client_id"):
         rows.append([InlineKeyboardButton("↗ Открыть в Atlas", url=f"{APP_URL}/me/sessions/{session_id}")])
     athlete = packages.OLGA if fact.get("client_id") else packages.VLADIMIR
-    if athlete == packages.VLADIMIR and (
+    if (
         state in ("created", "completed_plan") or (
             state == "duplicate_source" and result.get("source_kind") != "supplement" and not supplement
         )
