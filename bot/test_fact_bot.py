@@ -444,6 +444,68 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         req = api.call_args.args[2]
         self.assertEqual((req["source_text"], req["exercises"]), (msg.text, []))
 
+    def test_previous_gym_reads_last_done_before_date(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "atlas.db"
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                    CREATE TABLE clients(id,login);
+                    CREATE TABLE gyms(id,name);
+                    CREATE TABLE planned_sessions(id,client_id,date,status,gym_id);
+                    INSERT INTO clients VALUES (7,'Vladimir'),(8,'Olga');
+                    INSERT INTO gyms VALUES (1,'TopGym'),(2,'FitGround');
+                    INSERT INTO planned_sessions VALUES
+                      (1,7,'2026-11-01','done',1),
+                      (2,7,'2026-11-10','done',2),
+                      (3,7,'2026-11-11','skipped',1),
+                      (4,7,'2026-11-12','done',NULL);
+                """)
+            with patch.object(bot, "ATLAS_DB", path):
+                self.assertEqual(
+                    bot._previous_gym({"client_id": 0, "date": "2026-11-12"}),
+                    ("FitGround", "2026-11-10"),
+                )
+                self.assertIsNone(bot._previous_gym({"client_id": 8, "date": "2026-11-12"}))
+
+    async def test_gym_mismatch_as_previous_requires_confirmation(self):
+        msg = await self._text("Топ\n1. Тяга 40×8")
+        with patch.object(bot, "_previous_gym", return_value=("FitGround", "2026-11-10")), \
+                patch.object(bot, "_api_gyms", return_value=["FitGround", "TopGym"]):
+            preview = await self._select(msg, "vladimir")
+        text = preview.edit_message_text.call_args.kwargs["text"]
+        self.assertIn("В тексте указан <b>TopGym</b>", text)
+        self.assertIn("<b>FitGround</b> · 10.11.2026 (Вт)", text)
+        self.assertIn("Подтверди зал", text)
+        self.assertEqual(self._draft(msg)["gym_hint"].startswith("В тексте указан"), True)
+        with patch.object(bot, "_api") as api:
+            refused = await self._tap(self._button(msg, "confirm:fact"))
+            self.assertIn("Сначала закончи выбор", refused.answer.call_args.args[0])
+            api.assert_not_called()
+        chosen = await self._tap(self._button(msg, "gym:0"))
+        self.assertNotIn("gym_hint", self._draft(msg))
+        self.assertIn("🏋 FitGround", chosen.edit_message_text.call_args.kwargs["text"])
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 91}) as api:
+            await self._tap(self._button(msg, "confirm:fact"))
+        self.assertEqual(api.call_args.args[2]["gym"], "FitGround")
+
+    async def test_same_gym_as_previous_saves_without_extra_question(self):
+        msg = await self._text("FitGround\n1. Тяга 40×8")
+        with patch.object(bot, "_previous_gym", return_value=("FitGround", "2026-11-10")):
+            preview = await self._select(msg, "vladimir")
+        self.assertNotIn("Подтверди зал", preview.edit_message_text.call_args.kwargs["text"])
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 92}) as api:
+            await self._tap(self._button(msg, "confirm:fact"))
+        self.assertEqual(api.call_args.args[2]["gym"], "FitGround")
+
+    async def test_unavailable_previous_gym_keeps_single_confirmation(self):
+        msg = await self._text("TopGym\n1. Тяга 40×8")
+        with patch.object(bot, "_previous_gym", side_effect=sqlite3.Error):
+            preview = await self._select(msg, "vladimir")
+        self.assertNotIn("Подтверди зал", preview.edit_message_text.call_args.kwargs["text"])
+        with patch.object(bot, "_api", return_value={"state": "created", "id": 93}) as api:
+            await self._tap(self._button(msg, "confirm:fact"))
+        self.assertEqual(api.call_args.args[2]["gym"], "TopGym")
+
     async def test_existing_session_requires_explicit_choice_and_sends_only_text(self):
         original = "FitGround\n1. Тяга 40×8"
         msg = await self._text(original)

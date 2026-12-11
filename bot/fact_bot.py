@@ -438,6 +438,29 @@ def _detect_gym(text: str) -> str | None:
     return None
 
 
+def _previous_gym(fact: dict) -> tuple[str, str] | None:
+    """Зал последней выполненной тренировки спортсмена до даты факта.
+
+    Читает SQLite АТЛАСА только на чтение; ошибки БД обрабатывает вызывающий.
+    """
+    client_id = fact.get("client_id") or 0
+    uri = ATLAS_DB.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        if not client_id:
+            row = db.execute("SELECT id FROM clients WHERE login=?", (CLIENT_LOGIN,)).fetchone()
+            client_id = row[0] if row else 0
+        if not client_id:
+            return None
+        row = db.execute(
+            """SELECT g.name, s.date FROM planned_sessions s
+               JOIN gyms g ON g.id = s.gym_id
+               WHERE s.client_id = ? AND s.status = 'done' AND s.date < ?
+               ORDER BY s.date DESC, s.id DESC LIMIT 1""",
+            (client_id, fact["date"]),
+        ).fetchone()
+    return (row[0], row[1]) if row else None
+
+
 def _classify_title(text: str) -> str:
     """Грубая классификация без AI; детали остаются в исходном комментарии."""
     s = " ".join(text.casefold().replace("ё", "е").split())
@@ -603,6 +626,8 @@ def _draft_view(fact: dict) -> dict:
             action = "Выбрать" if supplement else "Завершить"
             rows.append([button(f"{action} №{session['id']} · {label}", f"target:{session['id']}")])
     elif fact.get("gyms") is not None:
+        if fact.get("gym_hint"):
+            text += "\n\n" + fact["gym_hint"]
         text += "\n\n🏋 <b>В каком зале была тренировка?</b>"
         rows.extend([button(gym, f"gym:{index}")] for index, gym in enumerate(fact["gyms"]))
         rows.append([button("— без зала", "gym:none")])
@@ -629,6 +654,7 @@ def _clear_choices(fact: dict) -> None:
     fact.pop("choice_state", None)
     fact.pop("supplement_target", None)
     fact.pop("partial_confirm", None)
+    fact.pop("gym_hint", None)
 
 
 DATE_PROMPT = "Ответь на это сообщение датой в формате ДД.ММ.ГГГГ."
@@ -641,6 +667,27 @@ async def _choose_gym(fact: dict) -> None:
     except Exception:
         log.exception("gym list error")
         fact["gyms"] = ["TopGym", "FitGround"]
+
+
+async def _maybe_ask_gym(fact: dict) -> None:
+    """Спрашивает зал, если распознанный зал не совпадает с предыдущей тренировкой.
+
+    Слово в тексте — единственный источник зала, поэтому расхождение с историей
+    требует явного подтверждения: иначе опечатка тренера молча попадёт в АТЛАС.
+    """
+    try:
+        previous = await asyncio.to_thread(_previous_gym, fact)
+    except sqlite3.Error:
+        log.debug("previous gym lookup failed", exc_info=True)
+        return
+    if not previous or previous[0] == fact["gym"]:
+        return
+    fact["gym_hint"] = (
+        f"В тексте указан <b>{html.escape(fact['gym'])}</b>, а предыдущая тренировка "
+        f"была в <b>{html.escape(previous[0])}</b> · {_fmt_date(previous[1])}. "
+        "Подтверди зал."
+    )
+    await _choose_gym(fact)
 
 
 async def _ask_date(message: Message, fact: dict, text: str) -> None:
@@ -1069,6 +1116,8 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                 fact["parsed"] = parse_workout(fact["workout_text"], known)
                 if not fact["gym"]:
                     await _choose_gym(fact)
+                else:
+                    await _maybe_ask_gym(fact)
             await q.edit_message_text(**_draft_view(fact))
         elif action == "athlete":
             del fact["client_id"]
@@ -1091,6 +1140,7 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
             else:
                 return
             del fact["gyms"]
+            fact.pop("gym_hint", None)
             await q.edit_message_text(**_draft_view(fact))
         elif action == "confirm:parsed":
             # Частичный разбор сохраняется только после отдельного подтверждения.
