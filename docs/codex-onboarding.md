@@ -9,7 +9,7 @@ Codex и DeepSeek Harness — равноправные агенты; полно�
 - Go-веб-журнал — legacy, но продолжает работать: история, роли тренер/клиент, активная сессия, API `/api/active-session` и `/api/set-done` для WatchSmoke.
 - Новые тренировки записываются только в АТЛАС; legacy PostgreSQL — исторический источник по 30.06.2026.
 - Рабочий Telegram-бот — `fact_bot.py` с локальным парсером, без AI. `bot/bot.py` с Anthropic API — rollback-копия, systemd её не запускает.
-- Реальная версия production-бота в `/opt/workout-bot` может отличаться от `master`: незамёрженные worktree `feat/telegram-workout-intake`, `feat/two-athlete-workout-import`, `fix/athlete-package-isolation` и `fix/obsidian-atlas-updates` содержат выбор спортсмена, изоляцию пакетов и обновление Obsidian по ID.
+- Версия production-бота в `/opt/workout-bot` задеплоена из `master` (коммит `561d7a5` от 11.12.2026): выбор спортсмена, пакеты Ольги, подтверждение зала и релиз-ноты в `master` есть. Незамёрженной остаётся ветка `fix/obsidian-atlas-updates` (экспортёр Obsidian); её незакоммиченные правки `scripts/` не переносить без отдельного поручения.
 - Незакоммиченную правку `scripts/export_obsidian.py`, неотслеживаемые ТЗ, прототипы, логи и worktree не удалять, не сбрасывать, не объединять и не переносить без отдельного поручения.
 
 ## Интеграции
