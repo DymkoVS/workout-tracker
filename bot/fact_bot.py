@@ -669,24 +669,33 @@ async def _choose_gym(fact: dict) -> None:
         fact["gyms"] = ["TopGym", "FitGround"]
 
 
-async def _maybe_ask_gym(fact: dict) -> None:
-    """Спрашивает зал, если распознанный зал не совпадает с предыдущей тренировкой.
+async def _ask_gym(fact: dict) -> None:
+    """Зал подтверждается всегда: слово в тексте — только догадка.
 
-    Слово в тексте — единственный источник зала, поэтому расхождение с историей
-    требует явного подтверждения: иначе опечатка тренера молча попадёт в АТЛАС.
+    Подсказка показывает, что было в тексте и где была предыдущая тренировка,
+    чтобы выбор был осознанным, а не повторением ошибки тренера.
     """
+    previous = None
     try:
         previous = await asyncio.to_thread(_previous_gym, fact)
     except sqlite3.Error:
         log.debug("previous gym lookup failed", exc_info=True)
-        return
-    if not previous or previous[0] == fact["gym"]:
-        return
-    fact["gym_hint"] = (
-        f"В тексте указан <b>{html.escape(fact['gym'])}</b>, а предыдущая тренировка "
-        f"была в <b>{html.escape(previous[0])}</b> · {_fmt_date(previous[1])}. "
-        "Подтверди зал."
-    )
+    # Возвращаемся к догадке из текста: подтверждение относится к текущему выбору.
+    fact["gym"] = fact.get("detected_gym", fact.get("gym"))
+    gym = fact["gym"]
+    if gym:
+        hint = f"В тексте указан <b>{html.escape(gym)}</b>"
+        if previous:
+            hint += (f", предыдущая тренировка — <b>{html.escape(previous[0])}</b>"
+                     f" · {_fmt_date(previous[1])}")
+        fact["gym_hint"] = hint + ". Подтверди зал."
+    elif previous:
+        fact["gym_hint"] = (
+            f"В тексте зал не указан. Предыдущая тренировка — "
+            f"<b>{html.escape(previous[0])}</b> · {_fmt_date(previous[1])}."
+        )
+    else:
+        fact.pop("gym_hint", None)
     await _choose_gym(fact)
 
 
@@ -922,11 +931,13 @@ async def handle_text(update: Update, _: ContextTypes.DEFAULT_TYPE):
     if not workout_text.strip():
         await message.reply_text("После пометки «Ольга» добавь текст тренировки.")
         return
+    detected_gym = _detect_gym(workout_text)
     fact = {
         "marked_olga": marked_olga,
         "date": _message_date(message),
         "title": _classify_title(workout_text),
-        "gym": _detect_gym(workout_text),
+        "gym": detected_gym,
+        "detected_gym": detected_gym,
         "source_text": text,
         "workout_text": workout_text,
     }
@@ -1114,10 +1125,7 @@ async def handle_callback(update: Update, _: ContextTypes.DEFAULT_TYPE):
                     log.exception("exercise catalog error")
                     known = set()
                 fact["parsed"] = parse_workout(fact["workout_text"], known)
-                if not fact["gym"]:
-                    await _choose_gym(fact)
-                else:
-                    await _maybe_ask_gym(fact)
+            await _ask_gym(fact)
             await q.edit_message_text(**_draft_view(fact))
         elif action == "athlete":
             del fact["client_id"]

@@ -272,6 +272,9 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
         catalog = patch.object(bot, "_known_exercises", return_value={"тяга", "платформа"})
         catalog.start()
         self.addCleanup(catalog.stop)
+        gyms = patch.object(bot, "_api_gyms", return_value=["FitGround", "TopGym"])
+        gyms.start()
+        self.addCleanup(gyms.stop)
 
     def _update(self, **data):
         return SimpleNamespace(
@@ -305,8 +308,20 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
     def _button(self, msg, action):
         return f"w:{self._draft(msg)['revision']}:{action}"
 
-    async def _select(self, msg, athlete):
-        return await self._tap(self._button(msg, f"athlete:{athlete}"))
+    async def _select(self, msg, athlete, gym="auto"):
+        """Выбирает спортсмена и, если нужно, подтверждает зал.
+
+        gym="auto" — подтвердить зал, распознанный в тексте (или оставить вопрос,
+        если зал не распознан); gym=None — остановиться на вопросе о зале.
+        """
+        q = await self._tap(self._button(msg, f"athlete:{athlete}"))
+        gyms = self._draft(msg).get("gyms")
+        if gyms is not None:
+            if gym == "auto":
+                gym = self._draft(msg).get("gym")
+            if gym in gyms:
+                q = await self._tap(self._button(msg, f"gym:{gyms.index(gym)}"))
+        return q
 
     async def test_fast_sends_keep_two_drafts_and_save_in_reverse_order(self):
         a = await self._text("FitGround\n1. Тяга 40×8")
@@ -325,6 +340,7 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("подтверди спортсмена", refused.answer.call_args.args[0])
             await self._select(b, "olga")
             await self._tap(first_choice)
+            await self._tap(self._button(a, "gym:0"))
             api.assert_not_called()
             saved_b = await self._tap(self._button(b, "confirm:parsed"))
             saved_a = await self._tap(self._button(a, "confirm:parsed"))
@@ -467,14 +483,14 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIsNone(bot._previous_gym({"client_id": 8, "date": "2026-11-12"}))
 
-    async def test_gym_mismatch_as_previous_requires_confirmation(self):
+    async def test_gym_is_confirmed_with_text_and_previous_context(self):
         msg = await self._text("Топ\n1. Тяга 40×8")
         with patch.object(bot, "_previous_gym", return_value=("FitGround", "2026-11-10")), \
                 patch.object(bot, "_api_gyms", return_value=["FitGround", "TopGym"]):
-            preview = await self._select(msg, "vladimir")
-        text = preview.edit_message_text.call_args.kwargs["text"]
+            asked = await self._select(msg, "vladimir", gym=None)
+        text = asked.edit_message_text.call_args.kwargs["text"]
         self.assertIn("В тексте указан <b>TopGym</b>", text)
-        self.assertIn("<b>FitGround</b> · 10.11.2026 (Вт)", text)
+        self.assertIn("предыдущая тренировка — <b>FitGround</b> · 10.11.2026 (Вт)", text)
         self.assertIn("Подтверди зал", text)
         self.assertEqual(self._draft(msg)["gym_hint"].startswith("В тексте указан"), True)
         with patch.object(bot, "_api") as api:
@@ -488,23 +504,54 @@ class TwoAthleteDraftTests(unittest.IsolatedAsyncioTestCase):
             await self._tap(self._button(msg, "confirm:fact"))
         self.assertEqual(api.call_args.args[2]["gym"], "FitGround")
 
-    async def test_same_gym_as_previous_saves_without_extra_question(self):
+    async def test_gym_is_confirmed_even_when_text_matches_previous(self):
         msg = await self._text("FitGround\n1. Тяга 40×8")
         with patch.object(bot, "_previous_gym", return_value=("FitGround", "2026-11-10")):
-            preview = await self._select(msg, "vladimir")
-        self.assertNotIn("Подтверди зал", preview.edit_message_text.call_args.kwargs["text"])
+            asked = await self._select(msg, "vladimir", gym=None)
+        text = asked.edit_message_text.call_args.kwargs["text"]
+        self.assertIn("В тексте указан <b>FitGround</b>", text)
+        self.assertIn("предыдущая тренировка — <b>FitGround</b> · 10.11.2026 (Вт)", text)
+        with patch.object(bot, "_api") as api:
+            refused = await self._tap(self._button(msg, "confirm:fact"))
+            self.assertIn("Сначала закончи выбор", refused.answer.call_args.args[0])
+            api.assert_not_called()
         with patch.object(bot, "_api", return_value={"state": "created", "id": 92}) as api:
+            await self._tap(self._button(msg, "gym:0"))
             await self._tap(self._button(msg, "confirm:fact"))
         self.assertEqual(api.call_args.args[2]["gym"], "FitGround")
 
-    async def test_unavailable_previous_gym_keeps_single_confirmation(self):
+    async def test_gym_is_confirmed_when_history_is_unavailable(self):
         msg = await self._text("TopGym\n1. Тяга 40×8")
         with patch.object(bot, "_previous_gym", side_effect=sqlite3.Error):
-            preview = await self._select(msg, "vladimir")
-        self.assertNotIn("Подтверди зал", preview.edit_message_text.call_args.kwargs["text"])
+            asked = await self._select(msg, "vladimir", gym=None)
+        text = asked.edit_message_text.call_args.kwargs["text"]
+        self.assertIn("В тексте указан <b>TopGym</b>", text)
+        self.assertNotIn("предыдущая тренировка", text)
         with patch.object(bot, "_api", return_value={"state": "created", "id": 93}) as api:
+            await self._tap(self._button(msg, "gym:1"))
             await self._tap(self._button(msg, "confirm:fact"))
         self.assertEqual(api.call_args.args[2]["gym"], "TopGym")
+
+    async def test_gym_question_suggests_previous_gym_when_text_has_none(self):
+        msg = await self._text("1. Тяга 40×8")
+        with patch.object(bot, "_previous_gym", return_value=("FitGround", "2026-11-10")):
+            asked = await self._select(msg, "vladimir", gym=None)
+        text = asked.edit_message_text.call_args.kwargs["text"]
+        self.assertIn("В тексте зал не указан", text)
+        self.assertIn("Предыдущая тренировка — <b>FitGround</b> · 10.11.2026 (Вт)", text)
+        self.assertIn("В каком зале была тренировка?", text)
+
+    async def test_switching_athlete_reasks_gym_with_text_guess(self):
+        msg = await self._text("Топ\n1. Тяга 40×8")
+        with patch.object(bot, "_previous_gym", return_value=None):
+            await self._select(msg, "vladimir", gym="FitGround")
+        self.assertEqual(self._draft(msg)["gym"], "FitGround")
+        await self._tap(self._button(msg, "athlete"))
+        with patch.object(bot, "_previous_gym", return_value=None):
+            asked = await self._select(msg, "olga", gym=None)
+        text = asked.edit_message_text.call_args.kwargs["text"]
+        self.assertIn("В тексте указан <b>TopGym</b>", text)
+        self.assertNotIn("FitGround", text)
 
     async def test_existing_session_requires_explicit_choice_and_sends_only_text(self):
         original = "FitGround\n1. Тяга 40×8"
