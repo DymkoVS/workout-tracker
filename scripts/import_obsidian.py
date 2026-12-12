@@ -23,7 +23,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from import_journal import split_groups, parse_group, find_user, DB_URL
 
-JOURNAL_DIR = Path.home() / "Desktop/Second Brain/Journal/Training"
+# Вольт вынесен из iCloud 12.12.2026. Старый путь оставлен запасным на случай отката.
+VAULT_CANDIDATES = (
+    Path.home() / "Vaults/Second Brain",
+    Path.home() / "Desktop/Second Brain",
+)
+VAULT_DIR = next((p for p in VAULT_CANDIDATES if p.is_dir()), VAULT_CANDIDATES[0])
+JOURNAL_DIR = VAULT_DIR / "Journal/Training"
 
 # ── markdown cleaning ─────────────────────────────────────────────────────────
 

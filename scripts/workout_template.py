@@ -2,7 +2,8 @@
 """
 workout_template.py — шаблон тренировки из журнала Obsidian.
 
-Читает: ~/Desktop/Second Brain/Journal/Training/20*.md
+Читает: ~/Vaults/Second Brain/Journal/Training/20*.md
+(старый путь ~/Desktop/Second Brain — запасной, после переноса вольта из iCloud)
 
 Использование:
   python3 scripts/workout_template.py legs      # Legs Full
@@ -18,7 +19,13 @@ import sys
 from pathlib import Path
 from datetime import date
 
-JOURNAL_DIR = Path.home() / "Desktop/Second Brain/Journal/Training"
+# Вольт вынесен из iCloud 12.12.2026. Старый путь оставлен запасным на случай отката.
+VAULT_CANDIDATES = (
+    Path.home() / "Vaults/Second Brain",
+    Path.home() / "Desktop/Second Brain",
+)
+VAULT_DIR = next((p for p in VAULT_CANDIDATES if p.is_dir()), VAULT_CANDIDATES[0])
+JOURNAL_DIR = VAULT_DIR / "Journal/Training"
 
 SPLIT_NAMES = {
     "legs":    "🦵  Legs Full",
